@@ -1,14 +1,17 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-from backend.guardrails.policy import evaluate_transaction, PolicyDecision
+from backend.guardrails.policy import PolicyDecision, evaluate_transaction
 from backend.guardrails.schemas import (
     ActionType,
     AuthorityEnvelope,
     MerchantProduct,
     TransactionProposal,
 )
-from backend.guardrails.transaction import TransactionState
-from backend.guardrails.transaction_manager import execute_transaction
+from backend.guardrails.transaction import (
+    InvalidTransition,
+    TransactionState,
+    check_transition,
+)
 
 
 def authority(
@@ -26,9 +29,7 @@ def authority(
         max_amount=max_amount,
         currency="INR",
         requires_inventory=True,
-        requires_price_revalidation=True,
-        expires_at=expires_at
-        or datetime.now(timezone.utc) + timedelta(hours=1),
+        expires_at=expires_at or datetime.now(UTC) + timedelta(hours=1),
     )
 
 
@@ -143,29 +144,17 @@ def main():
     # 7. Authority expires
     run_scenario(
         "Delegated authority has expired",
-        authority(
-            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)
-        ),
+        authority(expires_at=datetime.now(UTC) - timedelta(minutes=1)),
         product(price=3499),
         proposal(amount=3499),
     )
 
     # 8. State-machine protection
     print("[BLOCKED] Unauthorized transaction reaches payment execution")
-
-    from backend.guardrails.schemas import Transaction
-
-    transaction = Transaction(
-        transaction_id="txn_security_demo",
-        authority_id="auth_demo",
-        proposal=proposal(),
-        state=TransactionState.BLOCKED.value,
-    )
-
     try:
-        execute_transaction(transaction)
+        check_transition(TransactionState.BLOCKED.value, TransactionState.EXECUTING)
         print("       ERROR: unauthorized execution was allowed")
-    except ValueError as exc:
+    except InvalidTransition as exc:
         print(f"       Reason: {exc}")
 
     print()

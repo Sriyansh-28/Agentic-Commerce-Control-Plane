@@ -22,14 +22,12 @@ def create_purchase_proposal(
         raise ValueError("Quantity must be greater than zero.")
 
     if product.inventory < quantity:
-        raise ValueError(
-            "Requested quantity exceeds available inventory."
-        )
+        raise ValueError("Requested quantity exceeds available inventory.")
 
-    if product.price > intent.max_amount:
-        raise ValueError(
-            "Product price exceeds the user's maximum purchase amount."
-        )
+    total = product.price * quantity
+
+    if total > intent.max_amount:
+        raise ValueError("Product price exceeds the user's maximum purchase amount.")
 
     if product.currency != intent.currency:
         raise ValueError(
@@ -40,7 +38,7 @@ def create_purchase_proposal(
         action=ActionType.PURCHASE,
         product_id=product.product_id,
         merchant_id=product.merchant_id,
-        amount=product.price,
+        amount=total,
         currency=product.currency,
         quantity=quantity,
     )

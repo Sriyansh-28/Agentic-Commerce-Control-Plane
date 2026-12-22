@@ -1,0 +1,25 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+extend-exclude = ["frontend"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "S", "PL"]
+ignore = [
+    "B008",    # FastAPI dependencies are declared as defaults
+    "PLC0415", # the Gemini SDK is slow to import, so it loads on first use
+    "PLR0912", # the policy is one flat list of checks on purpose
+    "PLR0913",
+    "PLR0917",
+    "PLR2004", # status codes and small constants read better inline
+    "UP042",   # str + Enum keeps JSON output unchanged
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "PL"]
+"evaluation/*" = ["S", "PL"]

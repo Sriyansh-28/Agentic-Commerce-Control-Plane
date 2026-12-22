@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ActionType(str, Enum):
@@ -55,10 +55,22 @@ class AuthorityEnvelope(BaseModel):
     max_amount: int = Field(gt=0)
     currency: str = "INR"
 
+    # Most the agent may spend under this authority across all purchases.
+    # Defaults to max_amount, i.e. one full-price purchase.
+    total_limit: int = Field(default=0, ge=0)
+
     requires_inventory: bool = True
-    requires_price_revalidation: bool = True
 
     expires_at: datetime
+    revoked_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def default_total_limit(self) -> "AuthorityEnvelope":
+        if self.total_limit == 0:
+            self.total_limit = self.max_amount
+        if self.total_limit < self.max_amount:
+            raise ValueError("total_limit cannot be below max_amount.")
+        return self
 
 
 class MerchantProduct(BaseModel):
@@ -84,7 +96,6 @@ class MerchantProduct(BaseModel):
 class PolicyDecision(str, Enum):
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
-    REAUTHORIZE = "REAUTHORIZE"
 
 
 class PolicyResult(BaseModel):
@@ -96,7 +107,8 @@ class PolicyResult(BaseModel):
 
     decision: PolicyDecision
     reasons: list[str] = Field(default_factory=list)
-    
+
+
 class Transaction(BaseModel):
     transaction_id: str
     authority_id: str
@@ -107,3 +119,4 @@ class Transaction(BaseModel):
     # the server creates the payment order.
     razorpay_order_id: str | None = None
     razorpay_payment_id: str | None = None
+    updated_at: datetime | None = None

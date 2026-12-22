@@ -1,591 +1,504 @@
-import json
-import os
+import hashlib
+import hmac
+import logging
 import uuid
+from datetime import UTC, datetime, timedelta
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import text
+from sqlalchemy.exc import DataError
+from starlette.concurrency import run_in_threadpool
 
-from backend.agent.purchase_service import process_purchase_request
-from backend.data.catalog_store import (
-    get_product,
-    update_product_price,
+from backend.auth.api_keys import Principal, Role, create_key, require, revoke_key
+from backend.config import get_settings
+from backend.data import repository as repo
+from backend.data.database import transaction
+from backend.errors import AgentGuardError, Conflict, NotFound
+from backend.guardrails.schemas import (
+    ActionType,
+    AuthorityEnvelope,
+    MerchantProduct,
+    TransactionProposal,
 )
-from backend.data.seed import seed_demo_data
-from backend.guardrails.authority_store import get_authority
-from backend.guardrails.policy import evaluate_transaction
-from backend.guardrails.revalidation_service import (
-    revalidate_transaction,
+from backend.ledger.audit_log import read_stream, record_event, verify_stream
+from backend.observability import (
+    DECISIONS,
+    RequestContextMiddleware,
+    configure_logging,
+    request_id,
 )
-from backend.guardrails.schemas import TransactionProposal
-from backend.guardrails.transaction_manager import (
-    create_transaction,
-    validate_transaction,
-)
-from backend.guardrails.transaction_store import (
-    get_transaction,
-    save_transaction,
-)
-from backend.payments.execution_service import PaymentExecutionService
-from backend.payments.verification_service import (
-    verify_payment_signature,
-)
-from backend.webhooks.handler import process_payment_webhook
-from backend.data.database import initialize_database
-from backend.data.persistence import persist_transaction
+from backend.payments.provider import SimulatedProvider, get_provider
+from backend.services import demo, payments, purchases
+from backend.services.rate_limit import hit
 
+configure_logging()
+logger = logging.getLogger("backend.api")
+settings = get_settings()
 
 app = FastAPI(
     title="AgentGuard",
     description="Runtime control plane for bounded AI commerce actions.",
-    version="0.1.0",
+    version="1.0.0",
 )
-
-initialize_database()
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_origin_list,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
 )
+app.add_middleware(RequestContextMiddleware)
 
 
-seed_demo_data()
+def _error(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        {"detail": message, "code": code, "request_id": request_id.get()},
+        status_code=status,
+        headers={"WWW-Authenticate": "Bearer"} if status == 401 else None,
+    )
+
+
+@app.exception_handler(AgentGuardError)
+def handle_known_error(_: Request, exc: AgentGuardError) -> JSONResponse:
+    return _error(exc.status_code, exc.code, exc.message)
+
+
+@app.exception_handler(DataError)
+def handle_unstorable_value(_: Request, exc: DataError) -> JSONResponse:
+    # For example a number too large for the column, or a NUL byte in text.
+    return _error(400, "bad_request", "A value in the request is not valid.")
+
+
+# --- Request bodies ---------------------------------------------------------
 
 
 class AgentPurchaseRequest(BaseModel):
-    request: str
+    request: str = Field(min_length=1, max_length=500)
     authority_id: str
-    product_ids: list[str]
+    product_ids: list[str] = Field(min_length=1, max_length=50)
 
 
-class TransactionEvaluationRequest(BaseModel):
+class ProposalRequest(BaseModel):
     proposal: TransactionProposal
     authority_id: str
 
 
-class TransactionExecutionRequest(BaseModel):
+class TransactionRequest(BaseModel):
     transaction_id: str
 
 
 class PaymentVerificationRequest(BaseModel):
     transaction_id: str
-    razorpay_payment_id: str
-    razorpay_order_id: str
-    razorpay_signature: str
+    razorpay_payment_id: str = Field(min_length=1, max_length=100)
+    razorpay_order_id: str = Field(min_length=1, max_length=100)
+    razorpay_signature: str = Field(min_length=1, max_length=200)
 
 
-class TransactionStartRequest(BaseModel):
-    proposal: TransactionProposal
-    authority_id: str
+class PriceUpdateRequest(BaseModel):
+    price: int = Field(gt=0, le=10_000_000)
 
 
-class TransactionRevalidationRequest(BaseModel):
-    transaction_id: str
+class AuthorityRequest(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=100)
+    product_id: str
+    max_amount: int = Field(gt=0)
+    total_limit: int | None = Field(default=None, gt=0)
+    valid_minutes: int = Field(default=1440, gt=0, le=60 * 24 * 30)
+
+    @model_validator(mode="after")
+    def total_covers_one_purchase(self) -> "AuthorityRequest":
+        if self.total_limit is not None and self.total_limit < self.max_amount:
+            raise ValueError("total_limit cannot be below max_amount.")
+        return self
 
 
-class ProductPriceUpdateRequest(BaseModel):
-    price: int
+class KeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    roles: set[Role] = Field(min_length=1)
+    agent_id: str | None = None
+    merchant_id: str | None = None
+    valid_days: int | None = Field(default=90, gt=0, le=365)
+
+    @model_validator(mode="after")
+    def scoped_roles_need_an_owner(self) -> "KeyRequest":
+        if Role.AGENT in self.roles and not self.agent_id:
+            raise ValueError("An agent key needs agent_id.")
+        if Role.MERCHANT in self.roles and not self.merchant_id:
+            raise ValueError("A merchant key needs merchant_id.")
+        return self
+
+
+# --- Health -----------------------------------------------------------------
 
 
 @app.get("/")
-def health_check():
-    return {
-        "service": "AgentGuard",
-        "status": "running",
-    }
+def service_info():
+    return {"service": "AgentGuard", "status": "running"}
+
+
+@app.get("/readyz")
+def ready():
+    with transaction() as connection:
+        connection.execute(text("SELECT 1 FROM transactions LIMIT 1"))
+    return {"status": "ready"}
+
+
+@app.get("/metrics")
+def metrics(_: Principal = Depends(require(Role.AUDITOR))):
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+# --- Agent ------------------------------------------------------------------
 
 
 @app.post("/agent/purchase")
-def agent_purchase_endpoint(
-    request: AgentPurchaseRequest,
+def agent_purchase(
+    body: AgentPurchaseRequest,
+    principal: Principal = Depends(require(Role.AGENT)),
 ):
-    """
-    Convert a natural-language purchase request into a guarded
-    transaction proposal and authorize it through AgentGuard.
-
-    This endpoint does not execute payment.
-
-    Payment execution remains behind the existing
-    /transactions/execute security boundary.
-    """
-
-    try:
-        return process_purchase_request(
-            request=request.request,
-            authority_id=request.authority_id,
-            product_ids=request.product_ids,
+    """Turn a natural-language request into a guarded proposal. No payment."""
+    with transaction() as connection:
+        hit(
+            connection,
+            f"agent:{principal.key_id}",
+            settings.agent_requests_per_minute,
+            60,
         )
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
+    result = purchases.propose_from_text(
+        principal, body.request, body.authority_id, body.product_ids
+    )
+    DECISIONS.labels("proposal", result["decision"].value).inc()
+    return result
 
 
 @app.post("/transactions/evaluate")
-def evaluate_transaction_endpoint(
-    request: TransactionEvaluationRequest,
+def evaluate_transaction(
+    body: ProposalRequest, principal: Principal = Depends(require(Role.AGENT))
 ):
-    try:
-        authority = get_authority(request.authority_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    try:
-        product = get_product(request.proposal.product_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    result = evaluate_transaction(
-        proposal=request.proposal,
-        authority=authority,
-        product=product,
-    )
-
+    with transaction() as connection:
+        result, price = purchases.evaluate(
+            connection, principal, body.authority_id, body.proposal
+        )
     return {
         "decision": result.decision,
         "reasons": result.reasons,
-        "authority_id": authority.authority_id,
-        "product_id": product.product_id,
-        "current_price": product.price,
+        "authority_id": body.authority_id,
+        "product_id": body.proposal.product_id,
+        "current_price": price,
     }
 
 
 @app.post("/transactions/start")
-def start_transaction_endpoint(
-    request: TransactionStartRequest,
+def start_transaction(
+    body: ProposalRequest, principal: Principal = Depends(require(Role.AGENT))
 ):
-    try:
-        authority = get_authority(request.authority_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    try:
-        product = get_product(request.proposal.product_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    transaction_id = f"txn_{uuid.uuid4().hex[:12]}"
-
-    transaction = create_transaction(
-        transaction_id=transaction_id,
-        authority=authority,
-        proposal=request.proposal,
-    )
-
-    transaction = validate_transaction(
-        transaction=transaction,
-        authority=authority,
-        product=product,
-    )
-
-    persist_transaction(transaction)
-
-    if transaction.state != "AUTHORIZED":
-        return {
-            "transaction_id": transaction.transaction_id,
-            "state": transaction.state,
-            "decision": "BLOCK",
-            "reasons": [
-                "Transaction did not pass initial authorization."
-            ],
-            "message": "Checkout could not be authorized.",
-        }
-
+    with transaction() as connection:
+        tx, result, price = purchases.start(
+            connection, principal, body.authority_id, body.proposal
+        )
+    DECISIONS.labels("proposal", result.decision.value).inc()
     return {
-        "transaction_id": transaction.transaction_id,
-        "state": transaction.state,
-        "authority_id": transaction.authority_id,
-        "authorized_price": transaction.proposal.amount,
-        "current_price": product.price,
-        "currency": product.currency,
-        "message": (
-            "Checkout authorized. Payment has not been executed."
-        ),
-    }
-
-
-@app.post("/transactions/execute")
-def execute_transaction_endpoint(
-    request: TransactionExecutionRequest,
-):
-    # Load the existing checkout transaction.
-    try:
-        transaction = get_transaction(request.transaction_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    # Payment can only begin for an authorized checkout.
-    if transaction.state != "AUTHORIZED":
-        return {
-            "transaction_id": transaction.transaction_id,
-            "state": transaction.state,
-            "message": (
-                "Payment cannot be executed because the "
-                "transaction is not AUTHORIZED."
-            ),
-        }
-
-    # Load the authority associated with this transaction.
-    try:
-        authority = get_authority(transaction.authority_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    # Fetch the CURRENT merchant product state.
-    try:
-        current_product = get_product(
-            transaction.proposal.product_id
-        )
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    # Final server-side revalidation immediately before payment.
-    #
-    # This is the security boundary.
-    # The frontend cannot bypass this check.
-    final_result = revalidate_transaction(
-        transaction=transaction,
-        authority=authority,
-        product=current_product,
-    )
-
-    if final_result.decision.value != "ALLOW":
-        transaction.state = "BLOCKED"
-        persistent_transaction(transaction)
-
-        return {
-            "transaction_id": transaction.transaction_id,
-            "state": transaction.state,
-            "decision": final_result.decision,
-            "reasons": final_result.reasons,
-            "authorized_price": transaction.proposal.amount,
-            "current_price": current_product.price,
-            "currency": current_product.currency,
-            "message": (
-                "Final server-side revalidation blocked payment. "
-                "Razorpay was not called."
-            ),
-        }
-
-    # Only an authorized and freshly revalidated transaction
-    # is allowed to reach Razorpay.
-    payment_service = PaymentExecutionService()
-
-    execution_result = payment_service.execute(transaction)
-
-    persist_transaction(transaction)
-
-    return execution_result
-
-
-@app.post("/transactions/verify-payment")
-def verify_payment_endpoint(
-    request: PaymentVerificationRequest,
-):
-    """
-    Verify the Razorpay Checkout success response.
-
-    The server-created Razorpay order ID stored on the transaction
-    is the source of truth for signature verification.
-    """
-
-    try:
-        transaction = get_transaction(
-            request.transaction_id
-        )
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    # Payment verification is only valid for a transaction
-    # for which AgentGuard already created a Razorpay order.
-    if transaction.state != "EXECUTING":
-        return {
-            "transaction_id": transaction.transaction_id,
-            "state": transaction.state,
-            "verified": False,
-            "message": (
-                "Payment verification requires an EXECUTING "
-                "transaction."
-            ),
-        }
-
-    if not transaction.razorpay_order_id:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Transaction does not have a server-created "
-                "Razorpay order."
-            ),
-        )
-
-    # Never trust the order ID supplied by the browser.
-    if (
-        request.razorpay_order_id
-        != transaction.razorpay_order_id
-    ):
-        transaction.state = "FAILED"
-        persist_transaction(transaction)
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Razorpay order ID does not match the "
-                "server-created order."
-            ),
-        )
-
-    try:
-        verified = verify_payment_signature(
-            transaction=transaction,
-            payment_id=request.razorpay_payment_id,
-            signature=request.razorpay_signature,
-        )
-    except (ValueError, RuntimeError) as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-
-    if not verified:
-        transaction.state = "FAILED"
-        persist_transaction(transaction)
-
-        return {
-            "transaction_id": transaction.transaction_id,
-            "state": transaction.state,
-            "verified": False,
-            "message": (
-                "Razorpay signature verification failed. "
-                "Payment was not accepted by AgentGuard."
-            ),
-        }
-
-    # The payment response is authentic.
-    transaction.razorpay_payment_id = (
-        request.razorpay_payment_id
-    )
-    transaction.state = "CAPTURED"
-
-    persist_transaction(transaction)
-
-    return {
-        "transaction_id": transaction.transaction_id,
-        "state": transaction.state,
-        "verified": True,
-        "razorpay_order_id": transaction.razorpay_order_id,
-        "razorpay_payment_id": transaction.razorpay_payment_id,
-        "message": (
-            "Razorpay payment signature verified. "
-            "Transaction marked CAPTURED."
-        ),
+        "transaction_id": tx.transaction_id,
+        "state": tx.state,
+        "decision": result.decision,
+        "reasons": result.reasons,
+        "authority_id": tx.authority_id,
+        "authorized_price": tx.proposal.amount,
+        "current_price": price,
+        "currency": tx.proposal.currency,
     }
 
 
 @app.post("/transactions/revalidate")
-def revalidate_transaction_endpoint(
-    request: TransactionRevalidationRequest,
+def revalidate_transaction(
+    body: TransactionRequest, principal: Principal = Depends(require(Role.AGENT))
 ):
-    try:
-        transaction = get_transaction(request.transaction_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    try:
-        authority = get_authority(transaction.authority_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    try:
-        product = get_product(
-            transaction.proposal.product_id
+    """Re-run the policy check for a saved proposal. Changes nothing."""
+    with transaction() as connection:
+        tx = repo.get_transaction(connection, body.transaction_id)
+        result, price = purchases.evaluate(
+            connection, principal, tx.authority_id, tx.proposal
         )
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    result = revalidate_transaction(
-        transaction=transaction,
-        authority=authority,
-        product=product,
-    )
-
     return {
-        "transaction_id": transaction.transaction_id,
+        "transaction_id": tx.transaction_id,
+        "state": tx.state,
         "decision": result.decision,
         "reasons": result.reasons,
-        "authorized_price": transaction.proposal.amount,
-        "current_price": product.price,
-        "currency": product.currency,
+        "authorized_price": tx.proposal.amount,
+        "current_price": price,
+        "currency": tx.proposal.currency,
+    }
+
+
+@app.get("/transactions/{transaction_id}")
+def read_transaction(
+    transaction_id: str, principal: Principal = Depends(require(Role.AGENT))
+):
+    with transaction() as connection:
+        tx = repo.get_transaction(connection, transaction_id)
+        authority = repo.get_authority(connection, tx.authority_id)
+    principal.must_own_agent(authority.agent_id)
+    return tx
+
+
+# --- Payment ----------------------------------------------------------------
+
+
+@app.post("/transactions/execute")
+def execute_transaction(
+    body: TransactionRequest, principal: Principal = Depends(require(Role.AGENT))
+):
+    """Final check, then create the payment order. Safe to retry."""
+    result = payments.execute(principal, body.transaction_id, get_provider())
+    blocked = result["state"] == "BLOCKED"
+    DECISIONS.labels("execution", "BLOCK" if blocked else "ALLOW").inc()
+    return result
+
+
+@app.post("/transactions/verify-payment")
+def verify_payment(
+    body: PaymentVerificationRequest,
+    principal: Principal = Depends(require(Role.AGENT)),
+):
+    tx = payments.verify_checkout(
+        principal,
+        body.transaction_id,
+        body.razorpay_order_id,
+        body.razorpay_payment_id,
+        body.razorpay_signature,
+        get_provider(),
+    )
+    return {
+        "transaction_id": tx.transaction_id,
+        "state": tx.state,
+        "verified": True,
+        "razorpay_order_id": tx.razorpay_order_id,
+        "razorpay_payment_id": tx.razorpay_payment_id,
+        "message": "Payment signature verified.",
     }
 
 
 @app.post("/webhooks/razorpay")
 async def razorpay_webhook(request: Request):
-    """
-    Receive and process Razorpay webhook events.
-
-    The raw request body is used for signature verification.
-    The x-razorpay-event-id header is used for idempotency.
-    """
-
-    payload = await request.body()
-
+    """Authenticated by signature, not by API key."""
+    secret = settings.razorpay_webhook_secret
+    if secret is None:
+        raise NotFound("Webhooks are not enabled.")
     signature = request.headers.get("X-Razorpay-Signature")
     event_id = request.headers.get("x-razorpay-event-id")
-    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET")
-
-    if not signature:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing X-Razorpay-Signature header.",
-        )
-
-    if not event_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing x-razorpay-event-id header.",
-        )
-
-    if not webhook_secret:
-        raise HTTPException(
-            status_code=500,
-            detail="RAZORPAY_WEBHOOK_SECRET is not configured.",
-        )
-
-    try:
-        webhook_data = json.loads(
-            payload.decode("utf-8")
-        )
-    except json.JSONDecodeError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid JSON payload.",
-        ) from exc
-
-    payment = (
-        webhook_data
-        .get("payload", {})
-        .get("payment", {})
-        .get("entity", {})
+    if not signature or not event_id:
+        raise AgentGuardError("Missing Razorpay signature or event ID header.")
+    payload = await request.body()
+    return await run_in_threadpool(
+        payments.handle_webhook,
+        event_id,
+        payload,
+        signature,
+        secret.get_secret_value(),
     )
 
-    transaction_id = payment.get(
-        "notes",
-        {},
-    ).get("transaction_id")
 
-    if not transaction_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Transaction ID not found in payment notes.",
-        )
-
-    try:
-        transaction = get_transaction(transaction_id)
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    try:
-        transaction, was_duplicate = process_payment_webhook(
-            event_id=event_id,
-            payload=payload,
-            transaction=transaction,
-            signature=signature,
-            webhook_secret=webhook_secret,
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-
-    persist_transaction(transaction)
-
-    return {
-        "status": (
-            "duplicate"
-            if was_duplicate
-            else "processed"
-        ),
-        "transaction_id": transaction.transaction_id,
-        "state": transaction.state,
-    }
+# --- Merchant ---------------------------------------------------------------
 
 
 @app.post("/merchant/products/{product_id}/price")
-def update_merchant_product_price(
+def update_price(
     product_id: str,
-    request: ProductPriceUpdateRequest,
+    body: PriceUpdateRequest,
+    principal: Principal = Depends(require(Role.MERCHANT)),
 ):
-    try:
-        current_product = get_product(product_id)
-        old_price = current_product.price
-
-        product = update_product_price(
-            product_id=product_id,
-            new_price=request.price,
+    with transaction() as connection:
+        product = repo.get_product(connection, product_id, lock=True)
+        principal.must_own_merchant(product.merchant_id)
+        repo.set_price(connection, product_id, body.price)
+        record_event(
+            connection,
+            stream=f"merchant:{product.merchant_id}",
+            event_type="PRICE_CHANGED",
+            actor=principal.key_id,
+            details={
+                "product_id": product_id,
+                "old_price": product.price,
+                "new_price": body.price,
+            },
         )
-
-    except KeyError as exc:
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        ) from exc
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-
     return {
-        "product_id": product.product_id,
+        "product_id": product_id,
         "product_name": product.name,
-        "old_price": old_price,
-        "current_price": product.price,
+        "old_price": product.price,
+        "current_price": body.price,
         "currency": product.currency,
-        "message": "Merchant product price updated.",
+    }
+
+
+# --- Admin ------------------------------------------------------------------
+
+
+@app.post("/admin/keys", status_code=201)
+def issue_key(body: KeyRequest, principal: Principal = Depends(require(Role.ADMIN))):
+    expires_at = None
+    if body.valid_days is not None:
+        expires_at = datetime.now(UTC) + timedelta(days=body.valid_days)
+    with transaction() as connection:
+        key_id, api_key = create_key(
+            connection,
+            name=body.name,
+            roles=body.roles,
+            agent_id=body.agent_id,
+            merchant_id=body.merchant_id,
+            expires_at=expires_at,
+        )
+        record_event(
+            connection,
+            stream="admin",
+            event_type="KEY_CREATED",
+            actor=principal.key_id,
+            details={"key_id": key_id, "roles": sorted(r.value for r in body.roles)},
+        )
+    return {"key_id": key_id, "api_key": api_key, "expires_at": expires_at}
+
+
+@app.post("/admin/keys/{key_id}/revoke")
+def revoke_api_key(key_id: str, principal: Principal = Depends(require(Role.ADMIN))):
+    with transaction() as connection:
+        revoke_key(connection, key_id)
+        record_event(
+            connection,
+            stream="admin",
+            event_type="KEY_REVOKED",
+            actor=principal.key_id,
+            details={"key_id": key_id},
+        )
+    return {"key_id": key_id, "revoked": True}
+
+
+@app.post("/admin/products", status_code=201)
+def create_product(
+    body: MerchantProduct, principal: Principal = Depends(require(Role.ADMIN))
+):
+    with transaction() as connection:
+        if repo.get_products(connection, [body.product_id]):
+            raise Conflict("That product ID already exists.")
+        repo.add_product(connection, body)
+        record_event(
+            connection,
+            stream=f"merchant:{body.merchant_id}",
+            event_type="PRODUCT_CREATED",
+            actor=principal.key_id,
+            details={"product_id": body.product_id, "price": body.price},
+        )
+    return body
+
+
+@app.post("/admin/authorities", status_code=201)
+def create_authority(
+    body: AuthorityRequest, principal: Principal = Depends(require(Role.ADMIN))
+):
+    """Delegate spending power to an agent. Agents can never call this."""
+    with transaction() as connection:
+        product = repo.get_product(connection, body.product_id)
+        authority = AuthorityEnvelope(
+            authority_id=f"auth_{uuid.uuid4().hex}",
+            agent_id=body.agent_id,
+            allowed_action=ActionType.PURCHASE,
+            merchant_id=product.merchant_id,
+            product_id=product.product_id,
+            max_amount=body.max_amount,
+            total_limit=body.total_limit or body.max_amount,
+            currency=product.currency,
+            expires_at=datetime.now(UTC) + timedelta(minutes=body.valid_minutes),
+        )
+        repo.add_authority(connection, authority)
+        record_event(
+            connection,
+            stream=purchases.authority_stream(authority.authority_id),
+            event_type="AUTHORITY_CREATED",
+            actor=principal.key_id,
+            details=authority.model_dump(mode="json"),
+        )
+    return authority
+
+
+@app.post("/admin/authorities/{authority_id}/revoke")
+def revoke_authority(
+    authority_id: str, principal: Principal = Depends(require(Role.ADMIN))
+):
+    with transaction() as connection:
+        repo.get_authority(connection, authority_id, lock=True)
+        repo.revoke_authority(connection, authority_id)
+        record_event(
+            connection,
+            stream=purchases.authority_stream(authority_id),
+            event_type="AUTHORITY_REVOKED",
+            actor=principal.key_id,
+            details={},
+        )
+    return {"authority_id": authority_id, "revoked": True}
+
+
+# --- Audit ------------------------------------------------------------------
+
+
+@app.get("/audit/authorities/{authority_id}")
+def read_audit(
+    authority_id: str,
+    expected_head: str | None = None,
+    principal: Principal = Depends(require(Role.AGENT, Role.AUDITOR)),
+):
+    """The event history of one authority, plus a fresh integrity check."""
+    stream = purchases.authority_stream(authority_id)
+    with transaction() as connection:
+        authority = repo.get_authority(connection, authority_id)
+        if Role.AUDITOR not in principal.roles:
+            principal.must_own_agent(authority.agent_id)
+        integrity = verify_stream(connection, stream, expected_head)
+        events = read_stream(connection, stream)
+    return {"integrity": integrity, "events": events}
+
+
+# --- Public demo ------------------------------------------------------------
+
+
+def _client_bucket(request: Request) -> str:
+    """Stable per-client label. Hashed, so no IP address is stored."""
+    address = request.client.host if request.client else "unknown"
+    hops = settings.trusted_proxy_hops
+    if hops:
+        chain = [
+            part.strip()
+            for part in request.headers.get("x-forwarded-for", "").split(",")
+            if part.strip()
+        ]
+        if len(chain) >= hops:
+            address = chain[-hops]
+    key = settings.audit_hmac_key.get_secret_value().encode()
+    return hmac.new(key, address.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+@app.post("/demo/session", status_code=201)
+def start_demo(request: Request):
+    if not settings.demo_enabled:
+        raise NotFound("The demo is not enabled.")
+    return demo.create_session(_client_bucket(request))
+
+
+@app.post("/demo/checkout")
+def simulate_checkout(
+    body: TransactionRequest, principal: Principal = Depends(require(Role.AGENT))
+):
+    """Stand-in for Razorpay Checkout. Exists only with the simulated provider."""
+    provider = get_provider()
+    if not settings.demo_enabled or not isinstance(provider, SimulatedProvider):
+        raise NotFound("Simulated checkout is not enabled.")
+    tx = read_transaction(body.transaction_id, principal)
+    if not tx.razorpay_order_id:
+        raise Conflict("This transaction has no payment order yet.")
+    payment_id = f"pay_sim_{uuid.uuid4().hex[:14]}"
+    return {
+        "razorpay_order_id": tx.razorpay_order_id,
+        "razorpay_payment_id": payment_id,
+        "razorpay_signature": provider.sign_checkout(tx.razorpay_order_id, payment_id),
     }

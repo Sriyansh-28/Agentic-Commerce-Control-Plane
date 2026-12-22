@@ -7,3 +7,7 @@ __pycache__/
 # Local SQLite database
 *.db
 .vercel
+node_modules/
+dist/
+.pytest_cache/
+.ruff_cache/

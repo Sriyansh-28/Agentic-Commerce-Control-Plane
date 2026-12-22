@@ -1,10 +1,9 @@
-from backend.data.catalog_store import get_product
 from backend.guardrails.schemas import MerchantProduct, UserIntent
 
 
 def find_matching_product(
     intent: UserIntent,
-    product_ids: list[str],
+    products: list[MerchantProduct],
 ) -> MerchantProduct:
     """
     Find an authoritative merchant product matching the user's intent.
@@ -17,12 +16,7 @@ def find_matching_product(
 
     candidates: list[MerchantProduct] = []
 
-    for product_id in product_ids:
-        try:
-            product = get_product(product_id)
-        except KeyError:
-            continue
-
+    for product in products:
         if product.category.lower() != intent.category.lower():
             continue
 

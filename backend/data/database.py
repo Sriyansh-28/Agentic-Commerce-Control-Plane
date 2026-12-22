@@ -1,60 +1,33 @@
-import os
-import sqlite3
-from pathlib import Path
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import lru_cache
+
+from sqlalchemy import Connection, Engine, NullPool, create_engine
+
+from backend.config import get_settings
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+@lru_cache
+def get_engine() -> Engine:
+    settings = get_settings()
+    options: dict = {
+        "connect_args": {
+            "connect_timeout": 10,
+            # Transaction-mode poolers (Neon, PgBouncer) can hand the next
+            # query to a different server connection, which breaks prepared
+            # statements.
+            "prepare_threshold": None,
+        }
+    }
+    if settings.database_pool:
+        options |= {"pool_size": 10, "max_overflow": 10, "pool_pre_ping": True}
+    else:
+        options["poolclass"] = NullPool
+    return create_engine(settings.sqlalchemy_url, **options)
 
-if os.getenv("VERCEL"):
-    DATABASE_PATH = Path("/tmp/agentguard.db")
-else:
-    DATABASE_PATH = PROJECT_ROOT / "backend" / "data" / "agentguard.db"
 
-
-def get_connection() -> sqlite3.Connection:
-    connection = sqlite3.connect(DATABASE_PATH)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
-def initialize_database() -> None:
-    connection = get_connection()
-
-    try:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transactions (
-                transaction_id TEXT PRIMARY KEY,
-                authority_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                product_id TEXT NOT NULL,
-                merchant_id TEXT NOT NULL,
-                amount INTEGER NOT NULL,
-                currency TEXT NOT NULL,
-                quantity INTEGER NOT NULL,
-                state TEXT NOT NULL,
-                razorpay_order_id TEXT,
-                razorpay_payment_id TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                transaction_id TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                state TEXT NOT NULL,
-                details TEXT,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-
-        connection.commit()
-
-    finally:
-        connection.close()
+@contextmanager
+def transaction() -> Iterator[Connection]:
+    """One database transaction: commits on success, rolls back on any error."""
+    with get_engine().begin() as connection:
+        yield connection

@@ -6,24 +6,17 @@ from pydantic import BaseModel, Field
 
 from backend.guardrails.schemas import UserIntent
 
-
 load_dotenv()
 
 
 class GeminiIntent(BaseModel):
-    category: str = Field(
-        description="The product category requested by the user."
-    )
+    category: str = Field(description="The product category requested by the user.")
     size: int | None = Field(
         default=None,
-        description="Explicit numeric product size, or null if not specified."
+        description="Explicit numeric product size, or null if not specified.",
     )
-    max_amount: int = Field(
-        description="Maximum amount the user is willing to spend."
-    )
-    currency: str = Field(
-        description="Three-letter currency code, such as INR."
-    )
+    max_amount: int = Field(description="Maximum amount the user is willing to spend.")
+    currency: str = Field(description="Three-letter currency code, such as INR.")
 
 
 def _normalize_category(category: str) -> str:
@@ -52,7 +45,10 @@ def parse_intent_with_gemini(request: str) -> UserIntent:
         "gemini-3.1-flash-lite",
     )
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options={"timeout": 8000},  # milliseconds
+    )
 
     system_instruction = """
 You are the intent extraction component of a payment-control system.
@@ -105,25 +101,19 @@ USER REQUEST:
             },
         )
     except Exception as exc:
-        raise ValueError(
-            f"Gemini intent extraction failed: {exc}"
-        ) from exc
+        raise ValueError(f"Gemini intent extraction failed: {exc}") from exc
 
     try:
         parsed = GeminiIntent.model_validate_json(response.text)
     except Exception as exc:
-        raise ValueError(
-            "Gemini returned an invalid structured intent."
-        ) from exc
+        raise ValueError("Gemini returned an invalid structured intent.") from exc
 
     # ---------------------------------------------------------
     # Deterministic validation after LLM extraction
     # ---------------------------------------------------------
 
     if not parsed.category.strip():
-        raise ValueError(
-            "Could not determine the product category from the request."
-        )
+        raise ValueError("Could not determine the product category from the request.")
 
     normalized_category = _normalize_category(parsed.category)
 
@@ -143,9 +133,7 @@ USER REQUEST:
         )
 
     if not parsed.currency.strip():
-        raise ValueError(
-            "Could not determine the currency from the request."
-        )
+        raise ValueError("Could not determine the currency from the request.")
 
     return UserIntent(
         request=request.strip(),
