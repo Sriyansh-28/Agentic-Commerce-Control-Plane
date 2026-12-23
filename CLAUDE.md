@@ -23,7 +23,7 @@ Read README.md first. It has the design, the guarantees and the known limits.
 
 ## Working with Sriyansh
 
-He has to defend this code in interviews. After each change, explain what changed, why, and one alternative that was rejected. Then ask him one question an interviewer would ask about it.
+He has to defend this code in interviews. After each change, write in `NOTES.md` what changed, why, one alternative that was rejected, and the questions an interviewer would ask, with good answers. Keep `NOTES.md` out of git.
 
 ## Next milestones
 
