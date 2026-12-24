@@ -1,7 +1,13 @@
 from datetime import datetime
 from enum import Enum
+from typing import Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+# Blocked proposals are saved too, so everything an agent sends has a size limit.
+Identifier = Annotated[str, Field(min_length=1, max_length=100)]
+Currency = Annotated[str, Field(min_length=3, max_length=3)]
+Price = Annotated[int, Field(gt=0, le=10_000_000)]  # whole rupees
 
 
 class ActionType(str, Enum):
@@ -30,10 +36,10 @@ class TransactionProposal(BaseModel):
     """
 
     action: ActionType
-    product_id: str
-    merchant_id: str
+    product_id: Identifier
+    merchant_id: Identifier
     amount: int = Field(gt=0)
-    currency: str = "INR"
+    currency: Currency = "INR"
     quantity: int = Field(default=1, gt=0)
 
 
@@ -55,10 +61,22 @@ class AuthorityEnvelope(BaseModel):
     max_amount: int = Field(gt=0)
     currency: str = "INR"
 
+    # Most the agent may spend under this authority across all purchases.
+    # Defaults to max_amount, i.e. one full-price purchase.
+    total_limit: int = Field(default=0, ge=0)
+
     requires_inventory: bool = True
-    requires_price_revalidation: bool = True
 
     expires_at: datetime
+    revoked_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def default_total_limit(self) -> "AuthorityEnvelope":
+        if self.total_limit == 0:
+            self.total_limit = self.max_amount
+        if self.total_limit < self.max_amount:
+            raise ValueError("total_limit cannot be below max_amount.")
+        return self
 
 
 class MerchantProduct(BaseModel):
@@ -68,13 +86,13 @@ class MerchantProduct(BaseModel):
     This is the state we revalidate immediately before payment.
     """
 
-    product_id: str
-    merchant_id: str
+    product_id: Identifier
+    merchant_id: Identifier
 
     name: str
     category: str
 
-    price: int
+    price: Price
     currency: str = "INR"
 
     available_sizes: list[int] = Field(default_factory=list)
@@ -84,7 +102,6 @@ class MerchantProduct(BaseModel):
 class PolicyDecision(str, Enum):
     ALLOW = "ALLOW"
     BLOCK = "BLOCK"
-    REAUTHORIZE = "REAUTHORIZE"
 
 
 class PolicyResult(BaseModel):
@@ -96,7 +113,8 @@ class PolicyResult(BaseModel):
 
     decision: PolicyDecision
     reasons: list[str] = Field(default_factory=list)
-    
+
+
 class Transaction(BaseModel):
     transaction_id: str
     authority_id: str
@@ -107,3 +125,4 @@ class Transaction(BaseModel):
     # the server creates the payment order.
     razorpay_order_id: str | None = None
     razorpay_payment_id: str | None = None
+    updated_at: datetime | None = None

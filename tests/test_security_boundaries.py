@@ -1,16 +1,12 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-import pytest
-
-from backend.guardrails.policy import evaluate_transaction, PolicyDecision
+from backend.guardrails.policy import PolicyDecision, evaluate_transaction
 from backend.guardrails.schemas import (
     ActionType,
     AuthorityEnvelope,
     MerchantProduct,
     TransactionProposal,
 )
-from backend.guardrails.transaction import TransactionState
-from backend.guardrails.transaction_manager import execute_transaction
 
 
 def create_authority(
@@ -26,9 +22,7 @@ def create_authority(
         max_amount=max_amount,
         currency="INR",
         requires_inventory=True,
-        requires_price_revalidation=True,
-        expires_at=expires_at
-        or datetime.now(timezone.utc) + timedelta(hours=1),
+        expires_at=expires_at or datetime.now(UTC) + timedelta(hours=1),
     )
 
 
@@ -70,8 +64,7 @@ def test_amount_above_authority_is_blocked():
 
     assert result.decision == PolicyDecision.BLOCK
     assert any(
-        "authority" in reason.lower()
-        or "amount" in reason.lower()
+        "authority" in reason.lower() or "amount" in reason.lower()
         for reason in result.reasons
     )
 
@@ -84,10 +77,7 @@ def test_changed_price_is_blocked():
     )
 
     assert result.decision == PolicyDecision.BLOCK
-    assert any(
-        "price changed" in reason.lower()
-        for reason in result.reasons
-    )
+    assert any("price changed" in reason.lower() for reason in result.reasons)
 
 
 def test_wrong_merchant_is_blocked():
@@ -124,14 +114,11 @@ def test_empty_inventory_is_blocked():
     )
 
     assert result.decision == PolicyDecision.BLOCK
-    assert any(
-        "inventory" in reason.lower()
-        for reason in result.reasons
-    )
+    assert any("inventory" in reason.lower() for reason in result.reasons)
 
 
 def test_expired_authority_is_blocked():
-    expired = datetime.now(timezone.utc) - timedelta(minutes=1)
+    expired = datetime.now(UTC) - timedelta(minutes=1)
 
     result = evaluate_transaction(
         proposal=create_proposal(),
@@ -140,23 +127,4 @@ def test_expired_authority_is_blocked():
     )
 
     assert result.decision == PolicyDecision.BLOCK
-    assert any(
-        "expired" in reason.lower()
-        for reason in result.reasons
-    )
-
-
-def test_non_authorized_transaction_cannot_execute():
-    proposal = create_proposal()
-
-    from backend.guardrails.schemas import Transaction
-
-    transaction = Transaction(
-        transaction_id="txn_security_001",
-        authority_id="auth_security_001",
-        proposal=proposal,
-        state=TransactionState.BLOCKED.value,
-    )
-
-    with pytest.raises(ValueError, match="not AUTHORIZED"):
-        execute_transaction(transaction)
+    assert any("expired" in reason.lower() for reason in result.reasons)

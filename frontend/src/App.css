@@ -875,32 +875,7 @@ footer {
   line-height: 1.6;
 }
 
-.evaluation-score {
-  min-width: 120px;
-  padding: 12px 14px;
-  border: 1px solid #bfe5d1;
-  border-radius: 13px;
-  background: #f1fbf6;
-  text-align: right;
-}
 
-.evaluation-score strong {
-  display: block;
-  color: #1c9c65;
-  font-family: "Space Grotesk", sans-serif;
-  font-size: 25px;
-  letter-spacing: -0.8px;
-}
-
-.evaluation-score span {
-  display: block;
-  margin-top: 2px;
-  color: #73757f;
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.7px;
-  text-transform: uppercase;
-}
 
 .security-grid {
   display: grid;
@@ -988,10 +963,6 @@ footer {
   .security-evaluation .section-header {
     flex-direction: column;
   }
-
-  .evaluation-score {
-    text-align: left;
-  }
 }
 
 @media (max-width: 550px) {
@@ -1001,5 +972,46 @@ footer {
 
   .security-grid {
     grid-template-columns: 1fr;
+  }
+}
+.session-message {
+  max-width: 480px;
+  margin: 20vh auto;
+  padding: 0 24px;
+  text-align: center;
+}
+
+.audit-card {
+  margin-top: 24px;
+}
+
+.audit-list {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.audit-list li {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 16px;
+  align-items: baseline;
+  padding: 10px 0;
+  border-top: 1px solid #e6e7eb;
+}
+
+.audit-list time,
+.audit-list code {
+  color: #5d5f6b;
+  font-size: 13px;
+}
+
+@media (max-width: 480px) {
+  .audit-list li {
+    grid-template-columns: 1fr auto;
+  }
+
+  .audit-list code {
+    display: none;
   }
 }

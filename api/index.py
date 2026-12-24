@@ -1,26 +1,19 @@
-from backend.main import app
+"""Vercel entry point. Vercel sends /api/* here; the app's own routes have no prefix."""
+
+from backend.main import app as agentguard
 
 
-@app.middleware("http")
-async def strip_vercel_api_prefix(request, call_next):
-    """
-    Vercel routes /api/* requests to this FastAPI function.
+class StripApiPrefix:
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
 
-    The existing application routes intentionally remain unchanged
-    so local development continues to use:
-        /agent/purchase
-        /transactions/start
-        /transactions/execute
-        ...
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path == "/api" or path.startswith("/api/"):
+                scope = dict(scope, path=path[4:] or "/")
+                scope.pop("raw_path", None)
+        await self.wrapped(scope, receive, send)
 
-    Vercel therefore strips the /api prefix before FastAPI routing.
-    """
-    path = request.scope.get("path", "")
 
-    if path == "/api":
-        request.scope["path"] = "/"
-    elif path.startswith("/api/"):
-        request.scope["path"] = path[4:]
-
-    response = await call_next(request)
-    return response
+app = StripApiPrefix(agentguard)

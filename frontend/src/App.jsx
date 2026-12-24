@@ -1,36 +1,55 @@
 import { useEffect, useState } from "react";
 import "./App.css";
+import AuditTrail from "./AuditTrail";
+import { api, startSession } from "./api";
 
-const API_BASE =
-  import.meta.env.VITE_API_BASE ||
-  (import.meta.env.DEV
-    ? "http://127.0.0.1:8000"
-    : "/api");
+/*
+ * Main agentic-commerce entry point.
+ *
+ * Opens a private sandbox first, then shows the dashboard for it.
+ */
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [error, setError] = useState("");
 
-const PRODUCT = {
-  productId: "shoe_001",
-  merchantId: "merchant_001",
-  authorityId: "auth_001",
-  name: "Running Shoes",
-  size: 9,
-  initialPrice: 3499,
-  authorityLimit: 4000,
-};
+  useEffect(() => {
+    // One session per page load, even when StrictMode mounts twice.
+    sessionRequest ??= startSession();
+    sessionRequest.then(setSession, (err) => setError(err.message));
+  }, []);
 
+  if (session) {
+    return <Dashboard session={session} />;
+  }
 
-  /*
-   * Main agentic-commerce entry point.
-   *
-   * The user gives natural language.
-   * The backend agent:
-   *   1. parses intent
-   *   2. matches a product
-   *   3. creates a proposal
-   *   4. validates the proposal against authority
-   *
-   * No payment happens here.
-   */
-function App() {
+  return (
+    <div className="session-message" role="status">
+      {error || "Starting your private demo…"}
+    </div>
+  );
+}
+
+let sessionRequest = null;
+
+/*
+ * The user gives natural language. The backend agent parses the intent, matches
+ * a product, creates a proposal and checks it against the authority.
+ * No payment happens at that point.
+ */
+function Dashboard({ session }) {
+  const PRODUCT = {
+    productId: session.product.product_id,
+    merchantId: session.product.merchant_id,
+    authorityId: session.authority.authority_id,
+    name: session.product.name,
+    size: 9,
+    initialPrice: session.product.price,
+    authorityLimit: session.authority.max_amount,
+  };
+  const simulated = session.provider === "simulated";
+  const [auditVersion, setAuditVersion] = useState(0);
+  const refreshAudit = () => setAuditVersion((version) => version + 1);
+
   const [agentRequest, setAgentRequest] = useState(
     "Buy size-9 running shoes under ₹4,000"
   );
@@ -62,33 +81,18 @@ function App() {
    * Poll the backend for fresh transaction validation.
    *
    * Once Razorpay order creation starts, polling stops so the
-   * validation result cannot overwrite EXECUTING/CAPTURED.
+   * validation result cannot overwrite EXECUTING or PAYMENT_VERIFIED.
    */
   useEffect(() => {
-    if (!transactionId || razorpayOrderId) {
+    if (!transactionId || razorpayOrderId || decision === "BLOCKED") {
       return;
     }
 
     const checkTransaction = async () => {
       try {
-        const response = await fetch(
-          `${API_BASE}/transactions/revalidate`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
+        const data = await api("/transactions/revalidate", { body: {
               transaction_id: transactionId,
-            }),
-          }
-        );
-
-        if (!response.ok) {
-          throw new Error("Unable to revalidate transaction.");
-        }
-
-        const data = await response.json();
+            } });
 
         setCurrentPrice(data.current_price);
         setAuthorizedPrice(data.authorized_price);
@@ -101,10 +105,15 @@ function App() {
 
     checkTransaction();
 
-    const interval = setInterval(checkTransaction, 1000);
+    // Skipped while the tab is hidden, so an idle tab lets the database sleep.
+    const interval = setInterval(() => {
+      if (!document.hidden) {
+        checkTransaction();
+      }
+    }, 3000);
 
     return () => clearInterval(interval);
-  }, [transactionId, razorpayOrderId]);
+  }, [transactionId, razorpayOrderId, decision]);
 
   const askAgent = async () => {
     setAgentLoading(true);
@@ -114,25 +123,11 @@ function App() {
     setAgentResult(null);
 
     try {
-      const response = await fetch(`${API_BASE}/agent/purchase`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
+      const data = await api("/agent/purchase", { body: {
           request: agentRequest,
           authority_id: PRODUCT.authorityId,
           product_ids: [PRODUCT.productId],
-        }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Agent could not process the request."
-        );
-      }
+        } });
 
       setAgentResult(data);
 
@@ -157,6 +152,7 @@ function App() {
     } catch (err) {
       setError(err.message);
     } finally {
+      refreshAudit();
       setAgentLoading(false);
     }
   };
@@ -173,12 +169,7 @@ function App() {
     setReasons([]);
 
     try {
-      const response = await fetch(`${API_BASE}/transactions/start`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
+      const data = await api("/transactions/start", { body: {
           authority_id: PRODUCT.authorityId,
           proposal: {
             action: "PURCHASE",
@@ -188,16 +179,7 @@ function App() {
             currency: "INR",
             quantity: 1,
           },
-        }),
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Checkout could not be started."
-        );
-      }
+        } });
 
       if (data.state !== "AUTHORIZED") {
         setTransactionId(null);
@@ -229,6 +211,7 @@ function App() {
     } catch (err) {
       setError(err.message);
     } finally {
+      refreshAudit();
       setLoading(false);
     }
   };
@@ -249,28 +232,11 @@ function App() {
     setReasons([]);
 
     try {
-      const response = await fetch(
-        `${API_BASE}/transactions/execute`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
+      const data = await api("/transactions/execute", { body: {
             transaction_id: transactionId,
-          }),
-        }
-      );
+          } });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Payment execution failed."
-        );
-      }
-
-      setDecision(data.decision || data.state);
+      setDecision(data.state);
 
       setCurrentPrice(
         data.current_price ?? currentPrice
@@ -283,7 +249,7 @@ function App() {
         setRazorpayAmount(null);
 
         setError(
-          "AgentGuard stopped the payment before Razorpay was called."
+          "AgentGuard stopped the payment before the provider was called."
         );
 
         return;
@@ -298,136 +264,94 @@ function App() {
         setReasons([
           "AgentGuard authorized the transaction.",
           "Final server-side revalidation passed.",
-          "Razorpay order created successfully.",
-          "Payment is waiting for Razorpay Checkout.",
+          "Payment order created.",
+          "Payment is waiting for checkout.",
         ]);
       }
     } catch (err) {
       setError(err.message);
     } finally {
+      refreshAudit();
       setLoading(false);
     }
   };
 
   /*
-   * Opens Razorpay Checkout after AgentGuard has created
-   * a valid Razorpay order.
+   * Sends the checkout result to the backend, which checks the signature.
    */
-  const openRazorpayCheckout = () => {
-    if (!razorpayOrderId || !razorpayAmount) {
-      setError("Razorpay order is not ready yet.");
+  const verifyCheckout = async (result) => {
+    setLoading(true);
+    setError("");
+    setReasons([]);
+
+    try {
+      await api("/transactions/verify-payment", {
+        body: {
+          transaction_id: transactionId,
+          razorpay_payment_id: result.razorpay_payment_id,
+          razorpay_order_id: result.razorpay_order_id,
+          razorpay_signature: result.razorpay_signature,
+        },
+      });
+
+      setDecision("PAYMENT_VERIFIED");
+      setReasons([
+        simulated
+          ? "Simulated checkout completed. No money moved."
+          : "Razorpay Checkout completed.",
+        "Payment signature verified server-side.",
+        "Order matched the AgentGuard transaction.",
+      ]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      refreshAudit();
+      setLoading(false);
+    }
+  };
+
+  const openSimulatedCheckout = async () => {
+    try {
+      const result = await api("/demo/checkout", {
+        body: { transaction_id: transactionId },
+      });
+      await verifyCheckout(result);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  /*
+   * Opens checkout after AgentGuard has created a payment order.
+   */
+  const openCheckout = () => {
+    if (simulated) {
+      openSimulatedCheckout();
       return;
     }
 
     if (!window.Razorpay) {
-      setError(
-        "Razorpay Checkout failed to load. Please refresh the page."
-      );
+      setError("Razorpay Checkout failed to load. Please refresh the page.");
       return;
     }
 
-    const options = {
+    const razorpay = new window.Razorpay({
       key: import.meta.env.VITE_RAZORPAY_KEY_ID,
-
       amount: razorpayAmount,
-
       currency: "INR",
-
       name: "AgentGuard",
-
-      description:
-        "Agent-authorized Running Shoes purchase",
-
+      description: "Agent-authorized Running Shoes purchase",
       order_id: razorpayOrderId,
-
-      handler: async function (response) {
-        setLoading(true);
-        setError("");
-        setReasons([]);
-
-        try {
-          const verifyResponse = await fetch(
-            `${API_BASE}/transactions/verify-payment`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({
-                transaction_id: transactionId,
-                razorpay_payment_id:
-                  response.razorpay_payment_id,
-                razorpay_order_id:
-                  response.razorpay_order_id,
-                razorpay_signature:
-                  response.razorpay_signature,
-              }),
-            }
-          );
-
-          const data = await verifyResponse.json();
-
-          if (!verifyResponse.ok) {
-            throw new Error(
-              data.detail ||
-                "Payment verification failed."
-            );
-          }
-
-          if (!data.verified) {
-            throw new Error(
-              data.message ||
-                "AgentGuard could not verify the payment."
-            );
-          }
-
-          setDecision("CAPTURED");
-
-          setReasons([
-            "Razorpay Checkout completed.",
-            "Payment signature verified server-side.",
-            "Razorpay order matched the AgentGuard transaction.",
-            "Transaction marked CAPTURED.",
-          ]);
-
-          setError("");
-        } catch (err) {
-          setError(err.message);
-        } finally {
-          setLoading(false);
-        }
-      },
-
+      handler: verifyCheckout,
       modal: {
-        ondismiss: function () {
-          setError(
-            "Razorpay Checkout was closed before payment completed."
-          );
-        },
+        ondismiss: () =>
+          setError("Razorpay Checkout was closed before payment completed."),
       },
-    };
+    });
 
-    const razorpay = new window.Razorpay(options);
-
-    razorpay.on(
-      "payment.failed",
-      function (response) {
-        console.error(
-          "Razorpay payment failed:",
-          response
-        );
-
-        setError(
-          "Razorpay reported a payment failure."
-        );
-
-        setReasons([
-          "Razorpay Checkout was reached.",
-          "Razorpay reported payment failure.",
-          "AgentGuard did not mark the transaction CAPTURED.",
-        ]);
-      }
-    );
+    razorpay.on("payment.failed", () => {
+      setError("Razorpay reported a payment failure. You can try again.");
+    });
 
     razorpay.open();
   };
@@ -444,61 +368,21 @@ function App() {
     setError("");
 
     try {
-      const response = await fetch(
-        `${API_BASE}/merchant/products/${PRODUCT.productId}/price`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
+      const data = await api(`/merchant/products/${PRODUCT.productId}/price`, { body: {
             price: Number(merchantPrice),
-          }),
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Unable to update merchant price."
-        );
-      }
+          } });
 
       setCurrentPrice(data.current_price);
     } catch (err) {
       setError(err.message);
     } finally {
+      refreshAudit();
       setMerchantLoading(false);
     }
   };
 
-  /*
-   * Reset only the frontend state.
-   *
-   * The backend seed/reload behavior remains responsible for
-   * restoring demo merchant state.
-   */
-  const resetDemo = () => {
-    setAgentRequest(
-      "Buy size-9 running shoes under ₹4,000"
-    );
-
-    setAgentResult(null);
-
-    setTransactionId(null);
-    setRazorpayOrderId(null);
-    setRazorpayAmount(null);
-
-    setDecision("READY");
-    setReasons([]);
-
-    setAuthorizedPrice(PRODUCT.initialPrice);
-    setCurrentPrice(PRODUCT.initialPrice);
-    setMerchantPrice(PRODUCT.initialPrice);
-
-    setError("");
-  };
+  // A purchase uses up this sandbox's authority, so resetting means a new one.
+  const resetDemo = () => window.location.reload();
 
   const product = agentResult?.product || {
     product_id: PRODUCT.productId,
@@ -871,7 +755,7 @@ function App() {
                     <button
                       className="primary-button"
                       onClick={executePayment}
-                      disabled={loading}
+                      disabled={loading || decision === "BLOCKED"}
                     >
                       {loading
                         ? "Processing..."
@@ -885,12 +769,16 @@ function App() {
                   {razorpayOrderId && (
                     <button
                       className="primary-button"
-                      onClick={openRazorpayCheckout}
-                      disabled={loading}
+                      onClick={openCheckout}
+                      disabled={loading || decision === "PAYMENT_VERIFIED"}
                     >
                       {loading
                         ? "Verifying..."
-                        : "Open Razorpay Checkout"}
+                        : decision === "PAYMENT_VERIFIED"
+                          ? "Payment verified"
+                          : simulated
+                            ? "Complete simulated checkout"
+                            : "Open Razorpay Checkout"}
                     </button>
                   )}
 
@@ -906,7 +794,7 @@ function App() {
 
             {razorpayOrderId && (
               <div className="transaction-id">
-                Razorpay Order{" "}
+                Payment order{" "}
                 <code>{razorpayOrderId}</code>
               </div>
             )}
@@ -1012,6 +900,11 @@ function App() {
         </div>
 
 
+        <AuditTrail
+          authorityId={PRODUCT.authorityId}
+          version={auditVersion}
+        />
+
         {/* =====================================================
             SECURITY EVALUATION
         ====================================================== */}
@@ -1024,11 +917,6 @@ function App() {
                 AgentGuard revalidates delegated authority against fresh
                 merchant state before money moves.
               </p>
-            </div>
-
-            <div className="evaluation-score">
-              <strong>8 / 8</strong>
-              <span>controls enforced</span>
             </div>
           </div>
 
@@ -1114,8 +1002,9 @@ function App() {
               active={
                 decision === "ALLOW" ||
                 decision === "EXECUTING" ||
-                decision === "CAPTURED" ||
-                decision === "BLOCK"
+                decision === "PAYMENT_VERIFIED" ||
+                decision === "BLOCK" ||
+                decision === "BLOCKED"
               }
             />
 
@@ -1123,11 +1012,11 @@ function App() {
 
             <FlowStep
               number="04"
-              title="Razorpay"
+              title="Payment"
               description="Only a valid, freshly revalidated transaction can execute."
               active={
                 decision === "EXECUTING" ||
-                decision === "CAPTURED"
+                decision === "PAYMENT_VERIFIED"
               }
             />
           </div>
@@ -1135,7 +1024,7 @@ function App() {
       </main>
 
       <footer>
-        <span>AgentGuard v0.1.0</span>
+        <span>AgentGuard v1.0.0</span>
 
         <span>
           Every money action is bounded, explainable and gated.
@@ -1188,5 +1077,3 @@ function FlowStep({
     </div>
   );
 }
-
-export default App;

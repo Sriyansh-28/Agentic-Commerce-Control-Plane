@@ -1,12 +1,15 @@
+import logging
 import os
 import re
+from decimal import Decimal
 
 from dotenv import load_dotenv
 
 from backend.guardrails.schemas import UserIntent
 
-
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 
 def parse_user_intent(request: str) -> UserIntent:
@@ -33,8 +36,9 @@ def parse_user_intent(request: str) -> UserIntent:
             return parse_intent_with_gemini(normalized_request)
 
         except Exception as exc:
-            print(
-                f"Gemini unavailable, using deterministic fallback: {exc}"
+            # Type only: the provider's message can echo the user's text.
+            logger.warning(
+                "intent_llm_fallback", extra={"error_type": type(exc).__name__}
             )
 
     return _parse_user_intent_deterministically(normalized_request)
@@ -82,9 +86,7 @@ def _extract_category(request: str) -> str:
             if re.search(pattern, normalized):
                 return category
 
-    raise ValueError(
-        "Could not determine the product category from the request."
-    )
+    raise ValueError("Could not determine the product category from the request.")
 
 
 def _extract_size(request: str) -> int | None:
@@ -108,24 +110,26 @@ def _extract_max_amount(request: str) -> int:
     Extract the maximum allowed purchase amount.
 
     Supports common deterministic forms such as:
-        under ?4,000
-        below ?4000
-        max ?4,000
+        under ₹4,000
+        below ₹4000
+        max ₹4,000
         maximum 4000
+        under 4k
     """
 
+    amount_pattern = r"(\d[\d,]*(?:\.\d+)?)\s*(k\b)?"
     patterns = [
-    r"(?:under|below|max(?:imum)?|up\s*to)\s*(?:₹\s*)?([\d,]+)",
-    r"₹\s*([\d,]+)\s*(?:or\s*less|maximum)",
+        rf"(?:under|below|max(?:imum)?|up\s*to)\s*(?:₹\s*)?{amount_pattern}",
+        rf"₹\s*{amount_pattern}\s*(?:or\s*less|maximum)",
     ]
 
     for pattern in patterns:
         match = re.search(pattern, request.lower())
 
         if match:
-            amount = match.group(1).replace(",", "")
-            return int(amount)
+            amount = Decimal(match.group(1).replace(",", ""))
+            rupees = int(amount * 1000 if match.group(2) else amount)
+            if rupees > 0:
+                return rupees
 
-    raise ValueError(
-        "Could not determine the maximum purchase amount."
-    )
+    raise ValueError("Could not determine the maximum purchase amount.")

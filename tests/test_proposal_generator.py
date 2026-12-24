@@ -48,7 +48,7 @@ def test_purchase_proposal_uses_authoritative_product_price():
 
 def test_purchase_proposal_supports_quantity():
     product = create_product(inventory=5)
-    intent = create_intent()
+    intent = create_intent(max_amount=7000)
 
     proposal = create_purchase_proposal(
         intent=intent,
@@ -57,7 +57,16 @@ def test_purchase_proposal_supports_quantity():
     )
 
     assert proposal.quantity == 2
-    assert proposal.amount == 3499
+    assert proposal.amount == 6998
+
+
+def test_budget_covers_the_whole_quantity():
+    with pytest.raises(ValueError):
+        create_purchase_proposal(
+            intent=create_intent(max_amount=4000),
+            product=create_product(inventory=5),
+            quantity=2,
+        )
 
 
 def test_quantity_cannot_exceed_inventory():

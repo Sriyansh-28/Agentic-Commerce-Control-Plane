@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from backend.guardrails.policy import evaluate_transaction
 from backend.guardrails.schemas import (
@@ -19,7 +19,7 @@ def create_authority(max_amount: int = 4000):
         product_id="shoe_001",
         max_amount=max_amount,
         currency="INR",
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
     )
 
 
