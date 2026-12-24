@@ -77,6 +77,17 @@ Send `Authorization: Bearer <key>`. Only a hash of each key is stored. A key can
 
 Create the first admin with `python -m backend.cli create-admin --name you`. Visitors to the public demo each get a private sandbox and a key that expires after an hour.
 
+## Use it from an AI agent (MCP)
+
+`agentguard_mcp.py` gives an agent four tools: `propose_purchase`, `execute_purchase`, `get_transaction` and `read_audit`. It only forwards calls to the API, so there is one copy of the rules. It refuses any key that has more than the `agent` role.
+
+```bash
+pip install -r requirements-mcp.txt
+claude mcp add agentguard --env AGENTGUARD_URL=http://127.0.0.1:8000 --env AGENTGUARD_API_KEY=<agent key> -- python /full/path/to/agentguard_mcp.py
+```
+
+To try it, call `POST /demo/session` and use its `agent_api_key`. Then give the agent the authority ID and product ID from the same reply. The tests are in `tests/test_mcp.py`.
+
 ## Deploy for free (Vercel + Neon)
 
 1. Create a Neon project. Copy the **direct** and the **pooled** connection strings.

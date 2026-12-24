@@ -23,6 +23,7 @@ PROTECTED = [
     ("GET", "/audit/authorities/auth_001"),
     ("POST", "/demo/checkout"),
     ("GET", "/metrics"),
+    ("GET", "/me"),
 ]
 PUBLIC = {
     ("GET", "/"),
