@@ -37,6 +37,20 @@ def test_demo_attack_path_end_to_end(client):
     assert result.json()["state"] == "BLOCKED"
 
 
+def test_demo_agent_key_cannot_change_the_price(client):
+    demo, _ = session(client)
+    headers = {"Authorization": f"Bearer {demo['agent_api_key']}"}
+    me = client.get("/me", headers=headers).json()
+    assert me["roles"] == ["agent"]
+    assert me["agent_id"] == demo["authority"]["agent_id"]
+    response = client.post(
+        f"/merchant/products/{demo['product']['product_id']}/price",
+        json={"price": 1},
+        headers=headers,
+    )
+    assert response.status_code == 403
+
+
 def test_demo_visitors_are_isolated(client):
     first, _ = session(client)
     _, second_headers = session(client)

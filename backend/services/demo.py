@@ -57,6 +57,14 @@ def create_session(client_bucket: str) -> dict:
             merchant_id=product.merchant_id,
             expires_at=expires_at,
         )
+        # For trying the MCP server, which refuses a key that can change prices.
+        _, agent_api_key = create_key(
+            connection,
+            name=f"demo agent {suffix}",
+            roles={Role.AGENT},
+            agent_id=authority.agent_id,
+            expires_at=expires_at,
+        )
         record_event(
             connection,
             stream=authority_stream(authority.authority_id),
@@ -66,6 +74,7 @@ def create_session(client_bucket: str) -> dict:
         )
     return {
         "api_key": api_key,
+        "agent_api_key": agent_api_key,
         "expires_at": expires_at,
         "product": product,
         "authority": authority,

@@ -43,7 +43,7 @@ jobs:
           alembic check
           alembic downgrade base
       - run: pytest
-      - run: pip-audit -r requirements.txt
+      - run: pip-audit -r requirements.txt -r requirements-mcp.txt
 
   frontend:
     runs-on: ubuntu-latest

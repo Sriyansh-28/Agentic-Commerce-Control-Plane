@@ -161,6 +161,17 @@ def metrics(_: Principal = Depends(require(Role.AUDITOR))):
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
+@app.get("/me")
+def who_am_i(principal: Principal = Depends(require(*Role))):
+    """What the calling key may do. The MCP server uses it to refuse strong keys."""
+    return {
+        "key_id": principal.key_id,
+        "roles": sorted(role.value for role in principal.roles),
+        "agent_id": principal.agent_id,
+        "merchant_id": principal.merchant_id,
+    }
+
+
 # --- Agent ------------------------------------------------------------------
 
 

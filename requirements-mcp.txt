@@ -1,0 +1,3 @@
+# The MCP server only. The API does not need these.
+mcp==2.4.1
+httpx2==2.18.1
