@@ -125,6 +125,29 @@ def test_agent_cannot_use_another_agents_authority(client, world):
     assert world.state(transaction_id) == "AUTHORIZED"
 
 
+def test_another_agents_records_look_like_missing_ones(client, world):
+    """Different wording used to tell a caller which IDs exist."""
+    other = world.key({Role.AGENT, Role.MERCHANT}, agent_id="a_2", merchant_id="m_2")
+    transaction_id = world.start(client)
+    pairs = [
+        (f"/transactions/{transaction_id}", "/transactions/txn_missing", None),
+        ("/audit/authorities/auth_001", "/audit/authorities/auth_missing", None),
+        (
+            "/merchant/products/shoe_001/price",
+            "/merchant/products/shoe_missing/price",
+            {"price": 1},
+        ),
+    ]
+    for real, missing, body in pairs:
+        method = "POST" if body else "GET"
+        answers = [
+            client.request(method, path, json=body, headers=other)
+            for path in (real, missing)
+        ]
+        assert [a.status_code for a in answers] == [404, 404], real
+        assert answers[0].json()["detail"] == answers[1].json()["detail"], real
+
+
 def test_merchant_cannot_change_another_merchants_price(client, world):
     other = world.key({Role.MERCHANT}, merchant_id="merchant_002")
     response = client.post(

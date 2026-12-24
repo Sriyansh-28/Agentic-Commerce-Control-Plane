@@ -14,6 +14,10 @@ class NotFound(AgentGuardError):
     status_code = 404
     code = "not_found"
 
+    # One wording for "missing" and "not yours", so IDs cannot be probed.
+    def __init__(self, message: str = "No such record, or not yours to use."):
+        super().__init__(message)
+
 
 class Unauthenticated(AgentGuardError):
     status_code = 401

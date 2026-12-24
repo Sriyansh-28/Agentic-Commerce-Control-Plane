@@ -49,3 +49,15 @@ def test_missing_budget_is_rejected():
         match="Could not determine the maximum purchase amount",
     ):
         parse_user_intent("Buy size-9 running shoes")
+
+
+@pytest.mark.parametrize("text", ["Buy shoes under 4k", "Buy shoes under ₹4 K please"])
+def test_k_means_thousand(text):
+    """Used to be read as a budget of ₹4."""
+    assert parse_user_intent(text).max_amount == 4000
+
+
+@pytest.mark.parametrize("text", ["Buy shoes under , please", "Buy shoes under ₹0"])
+def test_unusable_budget_is_explained(text):
+    with pytest.raises(ValueError, match="Could not determine the maximum purchase"):
+        parse_user_intent(text)

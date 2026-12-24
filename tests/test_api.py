@@ -1,7 +1,9 @@
 import pytest
 from pydantic import ValidationError
 
-from backend.config import DEV_AUDIT_KEY, Settings
+from backend.config import DEV_AUDIT_KEY, Settings, get_settings
+from backend.data import repository as repo
+from backend.data.database import transaction
 
 
 def session(client):
@@ -113,6 +115,67 @@ def test_unstorable_values_are_a_client_error(client, world):
     assert nul.status_code < 500
 
 
+@pytest.mark.parametrize("field", ["merchant_id", "product_id", "currency"])
+def test_oversized_text_is_refused_before_it_is_stored(client, world, field):
+    """A blocked proposal is still saved, so its size has to be bounded."""
+    response = client.post(
+        "/transactions/start",
+        json=world.proposal(**{field: "A" * 100_000}),
+        headers=world.agent,
+    )
+    assert response.status_code == 422
+
+
+def test_one_key_cannot_flood_the_database(client, world, monkeypatch):
+    monkeypatch.setattr(get_settings(), "requests_per_minute", 5)
+    # Eleven is enough even if the one-minute window rolls over part-way.
+    codes = [
+        client.post(
+            "/transactions/start", json=world.proposal(), headers=world.agent
+        ).status_code
+        for _ in range(11)
+    ]
+    assert codes[0] == 200
+    assert 429 in codes
+    # The limit is per key, so one noisy agent does not lock out the rest.
+    assert client.get("/metrics", headers=world.auditor).status_code == 200
+
+
+@pytest.mark.parametrize("value", [rb'"\ud800"', rb'["\ud800"]'])
+def test_text_that_is_not_unicode_is_a_client_error(client, world, value):
+    """The first crashed the database driver, the second the error reply itself."""
+    response = client.post(
+        "/transactions/execute",
+        content=b'{"transaction_id": ' + value + b"}",
+        headers=world.agent | {"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("price", [0, -5])
+def test_product_needs_a_positive_price(client, world, price):
+    body = {
+        "product_id": "shoe_002",
+        "merchant_id": "merchant_001",
+        "name": "Trail Shoes",
+        "category": "shoes",
+        "price": price,
+        "inventory": 1,
+    }
+    response = client.post("/admin/products", json=body, headers=world.admin)
+    assert response.status_code == 422
+
+
+def test_second_revoke_keeps_the_first_time(client, world):
+    times = []
+    for _ in range(2):
+        client.post("/admin/authorities/auth_001/revoke", headers=world.admin)
+        with transaction() as connection:
+            times.append(repo.get_authority(connection, "auth_001").revoked_at)
+    assert times[0] is not None
+    assert times[0] == times[1]
+
+
 def test_internal_errors_do_not_leak(client, world, monkeypatch):
     def boom(*_):
         raise RuntimeError("secret detail")
@@ -137,3 +200,17 @@ def test_production_refuses_unsafe_settings():
         Settings(environment="production", audit_hmac_key=DEV_AUDIT_KEY, _env_file=None)
     with pytest.raises(ValidationError, match="RAZORPAY_KEY_ID"):
         Settings(payment_provider="razorpay", razorpay_key_id=None, _env_file=None)
+
+
+def test_public_demo_refuses_live_payment_keys():
+    """Visitors are anonymous, so the demo may never charge a real card."""
+    razorpay = {
+        "payment_provider": "razorpay",
+        "razorpay_key_secret": "x",
+        "razorpay_webhook_secret": "x",
+        "_env_file": None,
+    }
+    with pytest.raises(ValidationError, match="test keys"):
+        Settings(demo_enabled=True, razorpay_key_id="rzp_live_x", **razorpay)
+    Settings(demo_enabled=True, razorpay_key_id="rzp_test_x", **razorpay)
+    Settings(demo_enabled=False, razorpay_key_id="rzp_live_x", **razorpay)

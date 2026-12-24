@@ -1,7 +1,13 @@
 from datetime import datetime
 from enum import Enum
+from typing import Annotated
 
 from pydantic import BaseModel, Field, model_validator
+
+# Blocked proposals are saved too, so everything an agent sends has a size limit.
+Identifier = Annotated[str, Field(min_length=1, max_length=100)]
+Currency = Annotated[str, Field(min_length=3, max_length=3)]
+Price = Annotated[int, Field(gt=0, le=10_000_000)]  # whole rupees
 
 
 class ActionType(str, Enum):
@@ -30,10 +36,10 @@ class TransactionProposal(BaseModel):
     """
 
     action: ActionType
-    product_id: str
-    merchant_id: str
+    product_id: Identifier
+    merchant_id: Identifier
     amount: int = Field(gt=0)
-    currency: str = "INR"
+    currency: Currency = "INR"
     quantity: int = Field(default=1, gt=0)
 
 
@@ -80,13 +86,13 @@ class MerchantProduct(BaseModel):
     This is the state we revalidate immediately before payment.
     """
 
-    product_id: str
-    merchant_id: str
+    product_id: Identifier
+    merchant_id: Identifier
 
     name: str
     category: str
 
-    price: int
+    price: Price
     currency: str = "INR"
 
     available_sizes: list[int] = Field(default_factory=list)

@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+from decimal import Decimal
 
 from dotenv import load_dotenv
 
@@ -113,18 +114,22 @@ def _extract_max_amount(request: str) -> int:
         below ₹4000
         max ₹4,000
         maximum 4000
+        under 4k
     """
 
+    amount_pattern = r"(\d[\d,]*(?:\.\d+)?)\s*(k\b)?"
     patterns = [
-        r"(?:under|below|max(?:imum)?|up\s*to)\s*(?:₹\s*)?([\d,]+)",
-        r"₹\s*([\d,]+)\s*(?:or\s*less|maximum)",
+        rf"(?:under|below|max(?:imum)?|up\s*to)\s*(?:₹\s*)?{amount_pattern}",
+        rf"₹\s*{amount_pattern}\s*(?:or\s*less|maximum)",
     ]
 
     for pattern in patterns:
         match = re.search(pattern, request.lower())
 
         if match:
-            amount = match.group(1).replace(",", "")
-            return int(amount)
+            amount = Decimal(match.group(1).replace(",", ""))
+            rupees = int(amount * 1000 if match.group(2) else amount)
+            if rupees > 0:
+                return rupees
 
     raise ValueError("Could not determine the maximum purchase amount.")

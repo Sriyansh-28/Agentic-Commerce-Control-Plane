@@ -7,7 +7,8 @@ worker has its own authority, which is the normal case. --shared makes all
 workers fight over one authority's row lock, which is the worst case.
 
 Needs DATABASE_URL, because it creates its own keys and products directly.
-Use a throwaway database, and the simulated payment provider.
+Use a throwaway database, and the simulated payment provider. Start the API with
+REQUESTS_PER_MINUTE=100000000, or the per-key limit is all this measures.
 """
 
 import argparse

@@ -42,6 +42,8 @@ If the process dies between steps 1 and 3, the hold stays and `reconcile` finds 
 | A webhook takes effect once, and a failed one can be retried | `test_duplicate_is_ignored`, `test_webhook_before_the_order_is_saved_can_be_retried` |
 | Edited, removed or reordered audit events are detected | `test_tampering_is_found` |
 | An agent cannot use another agent's authority or grant itself one | `test_auth.py` |
+| A runaway key is limited in both the number and the size of its requests | `test_one_key_cannot_flood_the_database`, `test_oversized_text_is_refused_before_it_is_stored` |
+| The public demo refuses to start with live Razorpay keys | `test_public_demo_refuses_live_payment_keys` |
 
 ## Run it
 
@@ -64,7 +66,7 @@ pytest
 
 ## Access control
 
-Send `Authorization: Bearer <key>`. Only a hash of each key is stored.
+Send `Authorization: Bearer <key>`. Only a hash of each key is stored. A key can make 60 requests a minute (`REQUESTS_PER_MINUTE`).
 
 | Role | Can do |
 |---|---|
@@ -98,20 +100,21 @@ Logs are JSON with a request ID, which is also in every error reply. Prometheus 
 
 ## Load test
 
-`scripts/load_test.py`, 20 seconds per run, simulated payment provider. Each purchase is two API calls. The API (one process), Postgres and the load generator shared one 2-core 2.1 GHz machine, so treat these as a floor.
+`scripts/load_test.py`, 20 seconds per run, simulated payment provider. Each purchase is two API calls. The API (one process), Postgres and the load generator shared one laptop (Core i5-1035G1, 8 GB RAM, Windows 11), so treat these as a floor.
 
 | Run | Purchases/s | p50 | p95 | Errors |
 |---|---|---|---|---|
-| 1 worker | 22.5 | 44 ms | 52 ms | 0 |
-| 16 workers, separate authorities | 29.8 | 533 ms | 673 ms | 0 |
-| 16 workers, one shared authority | 30.4 | 530 ms | 603 ms | 0 |
+| 1 worker | 25.4 | 33 ms | 77 ms | 0 |
+| 16 workers, separate authorities | 16.1 | 921 ms | 1357 ms | 0 |
+| 16 workers, one shared authority | 18.1 | 863 ms | 1150 ms | 0 |
 
-The last two match, so CPU is the limit here and the row lock is not.
+Repeat runs differ by about 10%. Sharing one authority is no slower than using separate ones, so the row lock is not the limit. More workers lower the throughput here, and the cause has not been traced yet.
 
 ## Known limits
 
 - Someone with full database access could delete the newest audit events and roll the head back to match. Saving the head hash elsewhere and passing it as `expected_head` catches that.
 - An order that is never paid keeps its budget and stock held. There is no expiry job yet.
+- Revoking an authority stops new orders, but an order that already exists can still be paid.
 - Refunds are not handled.
 - Amounts are whole rupees.
 - The catalogue parser only knows shoes.

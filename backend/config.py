@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     demo_enabled: bool = False
     demo_session_minutes: int = Field(default=60, gt=0)
     demo_sessions_per_ip_per_hour: int = Field(default=20, gt=0)
+    # Per API key: every request, and the ones that may call the LLM.
+    requests_per_minute: int = Field(default=60, gt=0)
     agent_requests_per_minute: int = Field(default=20, gt=0)
 
     # Number of proxies in front of the app that append to X-Forwarded-For.
@@ -67,6 +69,9 @@ class Settings(BaseSettings):
                     "PAYMENT_PROVIDER=razorpay also needs "
                     + ", ".join(m.upper() for m in missing)
                 )
+            # Demo visitors are anonymous, so they must never reach real money.
+            if self.demo_enabled and not self.razorpay_key_id.startswith("rzp_test_"):
+                raise ValueError("DEMO_ENABLED=true needs Razorpay test keys.")
 
         if self.environment == "production":
             key = self.audit_hmac_key.get_secret_value()

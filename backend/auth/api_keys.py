@@ -15,9 +15,11 @@ from enum import Enum
 from fastapi import Depends, Request
 from sqlalchemy import Connection, func, insert, select, update
 
+from backend.config import get_settings
 from backend.data.database import transaction
 from backend.data.tables import api_keys
 from backend.errors import Forbidden, NotFound, Unauthenticated
+from backend.services.rate_limit import hit
 
 
 class Role(str, Enum):
@@ -41,12 +43,11 @@ class Principal:
 
     def must_own_agent(self, agent_id: str) -> None:
         if not self.is_admin and self.agent_id != agent_id:
-            # Same answer as a missing record, so IDs cannot be probed.
-            raise NotFound("Not found.")
+            raise NotFound()
 
     def must_own_merchant(self, merchant_id: str) -> None:
         if not self.is_admin and self.merchant_id != merchant_id:
-            raise NotFound("Not found.")
+            raise NotFound()
 
 
 def _hash(secret: str) -> str:
@@ -124,7 +125,11 @@ def authenticate(connection: Connection, header: str | None) -> Principal:
 
 def current_principal(request: Request) -> Principal:
     with transaction() as connection:
-        return authenticate(connection, request.headers.get("Authorization"))
+        principal = authenticate(connection, request.headers.get("Authorization"))
+        # Blocked and refused requests are saved too, so writes need a limit.
+        limit = get_settings().requests_per_minute
+        hit(connection, f"key:{principal.key_id}", limit, 60)
+    return principal
 
 
 def require(*allowed: Role):

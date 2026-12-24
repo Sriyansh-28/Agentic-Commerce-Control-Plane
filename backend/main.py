@@ -5,6 +5,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -21,7 +22,9 @@ from backend.errors import AgentGuardError, Conflict, NotFound
 from backend.guardrails.schemas import (
     ActionType,
     AuthorityEnvelope,
+    Identifier,
     MerchantProduct,
+    Price,
     TransactionProposal,
 )
 from backend.ledger.audit_log import read_stream, record_event, verify_stream
@@ -53,9 +56,9 @@ app.add_middleware(
 app.add_middleware(RequestContextMiddleware)
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
+def _error(status: int, code: str, detail: str | list) -> JSONResponse:
     return JSONResponse(
-        {"detail": message, "code": code, "request_id": request_id.get()},
+        {"detail": detail, "code": code, "request_id": request_id.get()},
         status_code=status,
         headers={"WWW-Authenticate": "Bearer"} if status == 401 else None,
     )
@@ -64,6 +67,13 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
 @app.exception_handler(AgentGuardError)
 def handle_known_error(_: Request, exc: AgentGuardError) -> JSONResponse:
     return _error(exc.status_code, exc.code, exc.message)
+
+
+@app.exception_handler(RequestValidationError)
+def handle_invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's own reply repeats the input, and crashes if that is not Unicode.
+    problems = [{k: e[k] for k in ("loc", "msg", "type")} for e in exc.errors()]
+    return _error(422, "invalid_request", problems)
 
 
 @app.exception_handler(DataError)
@@ -77,33 +87,33 @@ def handle_unstorable_value(_: Request, exc: DataError) -> JSONResponse:
 
 class AgentPurchaseRequest(BaseModel):
     request: str = Field(min_length=1, max_length=500)
-    authority_id: str
-    product_ids: list[str] = Field(min_length=1, max_length=50)
+    authority_id: Identifier
+    product_ids: list[Identifier] = Field(min_length=1, max_length=50)
 
 
 class ProposalRequest(BaseModel):
     proposal: TransactionProposal
-    authority_id: str
+    authority_id: Identifier
 
 
 class TransactionRequest(BaseModel):
-    transaction_id: str
+    transaction_id: Identifier
 
 
 class PaymentVerificationRequest(BaseModel):
-    transaction_id: str
+    transaction_id: Identifier
     razorpay_payment_id: str = Field(min_length=1, max_length=100)
     razorpay_order_id: str = Field(min_length=1, max_length=100)
     razorpay_signature: str = Field(min_length=1, max_length=200)
 
 
 class PriceUpdateRequest(BaseModel):
-    price: int = Field(gt=0, le=10_000_000)
+    price: Price
 
 
 class AuthorityRequest(BaseModel):
-    agent_id: str = Field(min_length=1, max_length=100)
-    product_id: str
+    agent_id: Identifier
+    product_id: Identifier
     max_amount: int = Field(gt=0)
     total_limit: int | None = Field(default=None, gt=0)
     valid_minutes: int = Field(default=1440, gt=0, le=60 * 24 * 30)
@@ -118,8 +128,8 @@ class AuthorityRequest(BaseModel):
 class KeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     roles: set[Role] = Field(min_length=1)
-    agent_id: str | None = None
-    merchant_id: str | None = None
+    agent_id: Identifier | None = None
+    merchant_id: Identifier | None = None
     valid_days: int | None = Field(default=90, gt=0, le=365)
 
     @model_validator(mode="after")

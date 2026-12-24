@@ -7,8 +7,6 @@ it in this order, or two requests can deadlock:
     authority -> product -> transaction -> audit head
 """
 
-from datetime import UTC, datetime
-
 from sqlalchemy import Connection, Table, func, insert, select, update
 
 from backend.data.tables import authorities, products, transactions
@@ -26,13 +24,13 @@ from backend.guardrails.transaction import (
 )
 
 
-def _one(connection: Connection, table: Table, key: str, label: str, lock: bool):
+def _one(connection: Connection, table: Table, key: str, lock: bool):
     query = select(table).where(list(table.primary_key)[0] == key)
     if lock:
         query = query.with_for_update()
     row = connection.execute(query).mappings().one_or_none()
     if row is None:
-        raise NotFound(f"{label} '{key}' was not found.")
+        raise NotFound()
     return row
 
 
@@ -43,7 +41,7 @@ def add_product(connection: Connection, product: MerchantProduct) -> None:
 def get_product(
     connection: Connection, product_id: str, lock: bool = False
 ) -> MerchantProduct:
-    row = _one(connection, products, product_id, "Product", lock)
+    row = _one(connection, products, product_id, lock)
     return MerchantProduct(**row)
 
 
@@ -79,7 +77,7 @@ def add_authority(connection: Connection, authority: AuthorityEnvelope) -> None:
 def get_authority(
     connection: Connection, authority_id: str, lock: bool = False
 ) -> AuthorityEnvelope:
-    row = _one(connection, authorities, authority_id, "Authority", lock)
+    row = _one(connection, authorities, authority_id, lock)
     return AuthorityEnvelope(**row)
 
 
@@ -87,7 +85,7 @@ def revoke_authority(connection: Connection, authority_id: str) -> None:
     connection.execute(
         update(authorities)
         .where(authorities.c.authority_id == authority_id)
-        .values(revoked_at=datetime.now(UTC))
+        .values(revoked_at=func.coalesce(authorities.c.revoked_at, func.now()))
     )
 
 
@@ -134,9 +132,7 @@ def add_transaction(connection: Connection, transaction: Transaction) -> None:
 def get_transaction(
     connection: Connection, transaction_id: str, lock: bool = False
 ) -> Transaction:
-    return _to_transaction(
-        _one(connection, transactions, transaction_id, "Transaction", lock)
-    )
+    return _to_transaction(_one(connection, transactions, transaction_id, lock))
 
 
 def find_by_order(connection: Connection, order_id: str) -> Transaction | None:
