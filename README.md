@@ -122,11 +122,11 @@ Logs are JSON with a request ID, which is also in every error reply. Prometheus 
 
 | Run | Purchases/s | p50 | p95 | Errors |
 |---|---|---|---|---|
-| 1 worker | 25.4 | 33 ms | 77 ms | 0 |
-| 16 workers, separate authorities | 16.1 | 921 ms | 1357 ms | 0 |
-| 16 workers, one shared authority | 18.1 | 863 ms | 1150 ms | 0 |
+| 1 worker | 33.8 | 27 ms | 37 ms | 0 |
+| 16 workers, separate authorities | 38.5 | 401 ms | 538 ms | 0 |
+| 16 workers, one shared authority | 45.6 | 349 ms | 445 ms | 0 |
 
-Repeat runs differ by about 10%. Sharing one authority is no slower than using separate ones, so the row lock is not the limit. More workers lower the throughput here, and the cause has not been traced yet.
+Measured on 26 December 2026. Two days earlier the same laptop gave 25.4, 16.1 and 18.1, so read these as a rough size, not a benchmark. The cause of that gap has not been traced. Both times, sharing one authority was no slower than using separate ones, so the row lock is not the limit.
 
 ## Known limits
 
