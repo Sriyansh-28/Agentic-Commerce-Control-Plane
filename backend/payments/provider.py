@@ -99,7 +99,7 @@ class RazorpayProvider:
 
 
 class SimulatedProvider:
-    """No network and no money. Used by the public demo, tests and load tests."""
+    """No network and no money. For trying things out, tests and load tests."""
 
     name = "simulated"
     secret = "simulated-provider-secret"  # noqa: S105  protects nothing

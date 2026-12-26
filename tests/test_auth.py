@@ -15,13 +15,18 @@ PROTECTED = [
     ("POST", "/transactions/verify-payment"),
     ("GET", "/transactions/txn_x"),
     ("POST", "/merchant/products/shoe_001/price"),
+    ("POST", "/merchant/products/shoe_001/stock"),
+    ("GET", "/admin/keys"),
     ("POST", "/admin/keys"),
     ("POST", "/admin/keys/x/revoke"),
+    ("GET", "/admin/products"),
     ("POST", "/admin/products"),
+    ("GET", "/admin/authorities"),
     ("POST", "/admin/authorities"),
+    ("GET", "/admin/transactions"),
     ("POST", "/admin/authorities/auth_001/revoke"),
     ("GET", "/audit/authorities/auth_001"),
-    ("POST", "/demo/checkout"),
+    ("POST", "/simulated/checkout"),
     ("GET", "/metrics"),
     ("GET", "/me"),
 ]
@@ -29,7 +34,6 @@ PUBLIC = {
     ("GET", "/"),
     ("GET", "/readyz"),
     ("POST", "/webhooks/razorpay"),  # authenticated by signature
-    ("POST", "/demo/session"),  # rate limited
 }
 
 
@@ -92,6 +96,13 @@ def test_revoked_key_stops_working(client, world):
     assert client.get("/metrics", headers=headers).status_code == 200
     client.post(f"/admin/keys/{issued['key_id']}/revoke", headers=world.admin)
     assert client.get("/metrics", headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize("who", ["agent", "merchant", "auditor"])
+@pytest.mark.parametrize("path", ["keys", "products", "authorities", "transactions"])
+def test_only_an_admin_can_list_everything(client, world, who, path):
+    reply = client.get(f"/admin/{path}", headers=getattr(world, who))
+    assert reply.status_code == 403
 
 
 def test_agent_cannot_change_prices_or_grant_itself_authority(client, world):

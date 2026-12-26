@@ -1,1079 +1,189 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 import AuditTrail from "./AuditTrail";
-import { api, startSession } from "./api";
+import Buy from "./Buy";
+import { Field, Form } from "./Form";
+import Keys from "./Keys";
+import Limits from "./Limits";
+import Products from "./Products";
+import Purchases from "./Purchases";
+import { SignedOut, api, hasKey, signIn, signOut } from "./api";
+import { pay } from "./pay";
 
-/*
- * Main agentic-commerce entry point.
- *
- * Opens a private sandbox first, then shows the dashboard for it.
- */
 export default function App() {
-  const [session, setSession] = useState(null);
-  const [error, setError] = useState("");
+  const [me, setMe] = useState(null);
+  const [checking, setChecking] = useState(hasKey);
+  const [problem, setProblem] = useState("");
 
   useEffect(() => {
-    // One session per page load, even when StrictMode mounts twice.
-    sessionRequest ??= startSession();
-    sessionRequest.then(setSession, (err) => setError(err.message));
+    if (!hasKey()) {
+      return;
+    }
+    api("/me")
+      .then(setMe, (error) => {
+        if (error instanceof SignedOut) {
+          signOut();
+        }
+        setProblem(error.message);
+      })
+      .finally(() => setChecking(false));
   }, []);
 
-  if (session) {
-    return <Dashboard session={session} />;
+  const leave = useCallback((message = "") => {
+    signOut();
+    setProblem(message);
+    setMe(null);
+  }, []);
+
+  return (
+    <>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">AG</span>
+          <span>AgentGuard</span>
+        </div>
+        {me && (
+          <button className="secondary" onClick={() => leave()}>
+            Sign out
+          </button>
+        )}
+      </header>
+      <main>
+        {me ? (
+          <Dashboard me={me} onSignedOut={leave} />
+        ) : checking ? (
+          <p role="status">Signing in…</p>
+        ) : (
+          <SignIn problem={problem} onDone={setMe} />
+        )}
+      </main>
+    </>
+  );
+}
+
+function SignIn({ problem, onDone }) {
+  return (
+    <section className="card sign-in">
+      <h1>Let an AI agent buy, within limits you set.</h1>
+      <p>
+        The agent can only propose. Fixed rules check your limit, the price and the
+        stock again right before any payment.
+      </p>
+      {problem && (
+        <p className="error" role="alert">
+          {problem}
+        </p>
+      )}
+      <Form button="Sign in" onSend={async ({ key }) => onDone(await signIn(key))}>
+        <Field
+          label="Owner key"
+          name="key"
+          type="password"
+          autoComplete="current-password"
+          required
+        />
+      </Form>
+      <p className="quiet">
+        This app is private to its owner.{" "}
+        <a href="https://github.com/Sriyansh-28/Agentic-Commerce-Control-Plane">
+          See how it works, or run your own
+        </a>
+        .
+      </p>
+    </section>
+  );
+}
+
+function Dashboard({ me, onSignedOut }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [historyOf, setHistoryOf] = useState(null);
+  const [version, setVersion] = useState(0);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [products, limits, purchases, keys] = await Promise.all([
+        api("/admin/products"),
+        api("/admin/authorities"),
+        api("/admin/transactions"),
+        api("/admin/keys"),
+      ]);
+      setData({ products, limits, purchases, keys, at: Date.now() });
+      setVersion((count) => count + 1);
+      setError("");
+    } catch (problem) {
+      if (problem instanceof SignedOut) {
+        onSignedOut(problem.message);
+      } else {
+        setError(problem.message);
+      }
+    }
+  }, [onSignedOut]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads once
+    refresh();
+  }, [refresh]);
+
+  /* Runs an action, then reloads so the screen shows what the server has. */
+  const act = async (path, body) => {
+    try {
+      return await api(path, body, "POST");
+    } finally {
+      await refresh();
+    }
+  };
+
+  if (!data) {
+    return error ? (
+      <p className="error" role="alert">
+        {error} <button onClick={refresh}>Try again</button>
+      </p>
+    ) : (
+      <p role="status">Loading…</p>
+    );
   }
 
-  return (
-    <div className="session-message" role="status">
-      {error || "Starting your private demo…"}
-    </div>
-  );
-}
-
-let sessionRequest = null;
-
-/*
- * The user gives natural language. The backend agent parses the intent, matches
- * a product, creates a proposal and checks it against the authority.
- * No payment happens at that point.
- */
-function Dashboard({ session }) {
-  const PRODUCT = {
-    productId: session.product.product_id,
-    merchantId: session.product.merchant_id,
-    authorityId: session.authority.authority_id,
-    name: session.product.name,
-    size: 9,
-    initialPrice: session.product.price,
-    authorityLimit: session.authority.max_amount,
-  };
-  const simulated = session.provider === "simulated";
-  const [auditVersion, setAuditVersion] = useState(0);
-  const refreshAudit = () => setAuditVersion((version) => version + 1);
-
-  const [agentRequest, setAgentRequest] = useState(
-    "Buy size-9 running shoes under ₹4,000"
-  );
-
-  const [agentLoading, setAgentLoading] = useState(false);
-  const [agentResult, setAgentResult] = useState(null);
-
-  const [currentPrice, setCurrentPrice] = useState(PRODUCT.initialPrice);
-  const [merchantPrice, setMerchantPrice] = useState(PRODUCT.initialPrice);
-
-  const [transactionId, setTransactionId] = useState(null);
-  const [razorpayOrderId, setRazorpayOrderId] = useState(null);
-  const [razorpayAmount, setRazorpayAmount] = useState(null);
-
-  const [decision, setDecision] = useState("READY");
-  const [reasons, setReasons] = useState([]);
-  const [authorizedPrice, setAuthorizedPrice] = useState(
-    PRODUCT.initialPrice
-  );
-
-  const [loading, setLoading] = useState(false);
-  const [merchantLoading, setMerchantLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  const priceChanged =
-    transactionId !== null && currentPrice !== authorizedPrice;
-
-  /*
-   * Poll the backend for fresh transaction validation.
-   *
-   * Once Razorpay order creation starts, polling stops so the
-   * validation result cannot overwrite EXECUTING or PAYMENT_VERIFIED.
-   */
-  useEffect(() => {
-    if (!transactionId || razorpayOrderId || decision === "BLOCKED") {
-      return;
-    }
-
-    const checkTransaction = async () => {
-      try {
-        const data = await api("/transactions/revalidate", { body: {
-              transaction_id: transactionId,
-            } });
-
-        setCurrentPrice(data.current_price);
-        setAuthorizedPrice(data.authorized_price);
-        setDecision(data.decision);
-        setReasons(data.reasons || []);
-      } catch (err) {
-        console.error(err);
-      }
-    };
-
-    checkTransaction();
-
-    // Skipped while the tab is hidden, so an idle tab lets the database sleep.
-    const interval = setInterval(() => {
-      if (!document.hidden) {
-        checkTransaction();
-      }
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [transactionId, razorpayOrderId, decision]);
-
-  const askAgent = async () => {
-    setAgentLoading(true);
-    setLoading(false);
-    setError("");
-    setReasons([]);
-    setAgentResult(null);
-
+  const nameOf = (id) =>
+    data.products.find((product) => product.product_id === id)?.name || id;
+  const payFor = async (id) => {
     try {
-      const data = await api("/agent/purchase", { body: {
-          request: agentRequest,
-          authority_id: PRODUCT.authorityId,
-          product_ids: [PRODUCT.productId],
-        } });
-
-      setAgentResult(data);
-
-      setTransactionId(data.transaction_id);
-      setRazorpayOrderId(null);
-      setRazorpayAmount(null);
-
-      setAuthorizedPrice(
-        data.proposal?.amount ?? PRODUCT.initialPrice
-      );
-
-      setCurrentPrice(
-        data.product?.price ?? PRODUCT.initialPrice
-      );
-
-      setMerchantPrice(
-        data.product?.price ?? PRODUCT.initialPrice
-      );
-
-      setDecision(data.decision || data.state || "READY");
-      setReasons(data.reasons || []);
-    } catch (err) {
-      setError(err.message);
+      return await pay(id, nameOf);
     } finally {
-      refreshAudit();
-      setAgentLoading(false);
+      await refresh();
     }
   };
-
-  /*
-   * Legacy/manual checkout path is intentionally retained.
-   *
-   * This gives the demo a direct transaction-start path while
-   * the primary UX uses the agent endpoint.
-   */
-  const startCheckout = async () => {
-    setLoading(true);
-    setError("");
-    setReasons([]);
-
-    try {
-      const data = await api("/transactions/start", { body: {
-          authority_id: PRODUCT.authorityId,
-          proposal: {
-            action: "PURCHASE",
-            product_id: PRODUCT.productId,
-            merchant_id: PRODUCT.merchantId,
-            amount: currentPrice,
-            currency: "INR",
-            quantity: 1,
-          },
-        } });
-
-      if (data.state !== "AUTHORIZED") {
-        setTransactionId(null);
-        setRazorpayOrderId(null);
-        setRazorpayAmount(null);
-
-        setAuthorizedPrice(PRODUCT.initialPrice);
-        setCurrentPrice(data.current_price ?? currentPrice);
-        setDecision(data.decision || "BLOCK");
-
-        setReasons(
-          data.reasons || [
-            "Transaction did not pass initial authorization.",
-          ]
-        );
-
-        return;
-      }
-
-      setTransactionId(data.transaction_id);
-      setRazorpayOrderId(null);
-      setRazorpayAmount(null);
-
-      setAuthorizedPrice(data.authorized_price);
-      setCurrentPrice(data.current_price);
-      setDecision(data.decision || "ALLOW");
-
-      setAgentResult(null);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      refreshAudit();
-      setLoading(false);
-    }
-  };
-
-  /*
-   * Final money-movement request.
-   *
-   * The frontend does not decide whether payment is safe.
-   * The backend performs final server-side revalidation.
-   */
-  const executePayment = async () => {
-    if (!transactionId) {
-      return;
-    }
-
-    setLoading(true);
-    setError("");
-    setReasons([]);
-
-    try {
-      const data = await api("/transactions/execute", { body: {
-            transaction_id: transactionId,
-          } });
-
-      setDecision(data.state);
-
-      setCurrentPrice(
-        data.current_price ?? currentPrice
-      );
-
-      setReasons(data.reasons || []);
-
-      if (data.state === "BLOCKED") {
-        setRazorpayOrderId(null);
-        setRazorpayAmount(null);
-
-        setError(
-          "AgentGuard stopped the payment before the provider was called."
-        );
-
-        return;
-      }
-
-      if (data.state === "EXECUTING") {
-        setRazorpayOrderId(data.order_id);
-        setRazorpayAmount(data.amount);
-
-        setError("");
-
-        setReasons([
-          "AgentGuard authorized the transaction.",
-          "Final server-side revalidation passed.",
-          "Payment order created.",
-          "Payment is waiting for checkout.",
-        ]);
-      }
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      refreshAudit();
-      setLoading(false);
-    }
-  };
-
-  /*
-   * Sends the checkout result to the backend, which checks the signature.
-   */
-  const verifyCheckout = async (result) => {
-    setLoading(true);
-    setError("");
-    setReasons([]);
-
-    try {
-      await api("/transactions/verify-payment", {
-        body: {
-          transaction_id: transactionId,
-          razorpay_payment_id: result.razorpay_payment_id,
-          razorpay_order_id: result.razorpay_order_id,
-          razorpay_signature: result.razorpay_signature,
-        },
-      });
-
-      setDecision("PAYMENT_VERIFIED");
-      setReasons([
-        simulated
-          ? "Simulated checkout completed. No money moved."
-          : "Razorpay Checkout completed.",
-        "Payment signature verified server-side.",
-        "Order matched the AgentGuard transaction.",
-      ]);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      refreshAudit();
-      setLoading(false);
-    }
-  };
-
-  const openSimulatedCheckout = async () => {
-    try {
-      const result = await api("/demo/checkout", {
-        body: { transaction_id: transactionId },
-      });
-      await verifyCheckout(result);
-    } catch (err) {
-      setError(err.message);
-    }
-  };
-
-  /*
-   * Opens checkout after AgentGuard has created a payment order.
-   */
-  const openCheckout = () => {
-    if (simulated) {
-      openSimulatedCheckout();
-      return;
-    }
-
-    if (!window.Razorpay) {
-      setError("Razorpay Checkout failed to load. Please refresh the page.");
-      return;
-    }
-
-    const razorpay = new window.Razorpay({
-      key: import.meta.env.VITE_RAZORPAY_KEY_ID,
-      amount: razorpayAmount,
-      currency: "INR",
-      name: "AgentGuard",
-      description: "Agent-authorized Running Shoes purchase",
-      order_id: razorpayOrderId,
-      handler: verifyCheckout,
-      modal: {
-        ondismiss: () =>
-          setError("Razorpay Checkout was closed before payment completed."),
-      },
-    });
-
-    razorpay.on("payment.failed", () => {
-      setError("Razorpay reported a payment failure. You can try again.");
-    });
-
-    razorpay.open();
-  };
-
-  /*
-   * Merchant simulator.
-   *
-   * This deliberately mutates merchant state after the agent
-   * has received authorization, allowing us to demonstrate
-   * stale authorization being blocked.
-   */
-  const updateMerchantPrice = async () => {
-    setMerchantLoading(true);
-    setError("");
-
-    try {
-      const data = await api(`/merchant/products/${PRODUCT.productId}/price`, { body: {
-            price: Number(merchantPrice),
-          } });
-
-      setCurrentPrice(data.current_price);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      refreshAudit();
-      setMerchantLoading(false);
-    }
-  };
-
-  // A purchase uses up this sandbox's authority, so resetting means a new one.
-  const resetDemo = () => window.location.reload();
-
-  const product = agentResult?.product || {
-    product_id: PRODUCT.productId,
-    merchant_id: PRODUCT.merchantId,
-    name: PRODUCT.name,
-    category: "shoes",
-    price: currentPrice,
-    currency: "INR",
-    available_sizes: [8, 9, 10],
-    inventory: 5,
-  };
-
-  const intent = agentResult?.intent;
-
-  const proposal = agentResult?.proposal;
+  const history = historyOf || data.limits[0]?.authority_id;
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div>
-          <div className="brand">
-            <span className="brand-mark">AG</span>
-            <span>AgentGuard</span>
-          </div>
-
-          <p className="subtitle">
-            Runtime Control Plane for Agentic Payments
-          </p>
-        </div>
-
-        <div className="principle">
-          <span>AI proposes.</span>
-          <strong>
-            Deterministic systems control money.
-          </strong>
-        </div>
-      </header>
-
-      <main className="dashboard">
-        <section className="hero">
-          <div>
-            <div className="eyebrow">
-              AGENTIC COMMERCE DEMO
-            </div>
-
-            <h1>
-              Bounded authority.
-              <br />
-              Verified at payment time.
-            </h1>
-
-            <p>
-              An AI agent can propose a purchase, but
-              AgentGuard revalidates the transaction immediately
-              before money moves.
-            </p>
-          </div>
-
-          <div className="security-badge">
-            <span className="pulse-dot"></span>
-
-            <div>
-              <small>CONTROL PLANE</small>
-              <strong>ACTIVE</strong>
-            </div>
-          </div>
-        </section>
-
-        {/* =====================================================
-            AGENT REQUEST
-        ====================================================== */}
-        <section className="card agent-card">
-          <div className="card-header">
-            <div>
-              <span className="card-label">
-                AGENT REQUEST
-              </span>
-
-              <h2>Tell the agent what to buy</h2>
-            </div>
-
-            <span className="simulator-tag">
-              NATURAL LANGUAGE
-            </span>
-          </div>
-
-          <p className="agent-description">
-            The agent interprets the user's request and creates
-            a bounded transaction proposal. It cannot directly
-            move money.
-          </p>
-
-          <div className="agent-input-row">
-            <input
-              className="agent-input"
-              value={agentRequest}
-              onChange={(event) =>
-                setAgentRequest(event.target.value)
-              }
-              placeholder="e.g. Buy size-9 running shoes under ₹4,000"
-              disabled={agentLoading || !!razorpayOrderId}
-            />
-
-            <button
-              className="agent-button"
-              onClick={askAgent}
-              disabled={
-                agentLoading ||
-                !agentRequest.trim() ||
-                !!razorpayOrderId
-              }
-            >
-              {agentLoading
-                ? "Thinking..."
-                : "Ask Agent"}
-            </button>
-          </div>
-
-          <div className="agent-example">
-            <span>TRY</span>
-            <button
-              onClick={() =>
-                setAgentRequest(
-                  "Buy size-9 running shoes under ₹4,000"
-                )
-              }
-            >
-              Buy size-9 running shoes under ₹4,000
-            </button>
-          </div>
-
-          {agentResult && (
-            <div className="agent-analysis">
-              <div className="analysis-header">
-                <div>
-                  <span className="card-label">
-                    AGENT OUTPUT
-                  </span>
-
-                  <strong>
-                    Proposal created — payment not executed
-                  </strong>
-                </div>
-
-                <span className="status-pill">
-                  {agentResult.state}
-                </span>
-              </div>
-
-              <div className="analysis-grid">
-                <div>
-                  <span>INTERPRETED CATEGORY</span>
-                  <strong>
-                    {intent?.category || "—"}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>REQUESTED SIZE</span>
-                  <strong>
-                    {intent?.size ?? "Any"}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>USER MAXIMUM</span>
-                  <strong>
-                    ₹
-                    {intent?.max_amount?.toLocaleString(
-                      "en-IN"
-                    ) || "—"}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>PROPOSED AMOUNT</span>
-                  <strong>
-                    ₹
-                    {proposal?.amount?.toLocaleString(
-                      "en-IN"
-                    ) || "—"}
-                  </strong>
-                </div>
-              </div>
-            </div>
-          )}
-        </section>
-
-        <div className="grid">
-          {/* =====================================================
-              CUSTOMER CHECKOUT
-          ====================================================== */}
-          <section className="card checkout-card">
-            <div className="card-header">
-              <div>
-                <span className="card-label">
-                  CUSTOMER CHECKOUT
-                </span>
-
-                <h2>Agent-selected product</h2>
-              </div>
-
-              <span className="status-pill">
-                {decision}
-              </span>
-            </div>
-
-            <div className="product">
-              <div className="product-image">👟</div>
-
-              <div className="product-info">
-                <h3>{product.name}</h3>
-
-                <p>
-                  Size{" "}
-                  {intent?.size ?? PRODUCT.size}
-                  {" · "}
-                  Quantity{" "}
-                  {proposal?.quantity ?? 1}
-                </p>
-
-                <span>
-                  Merchant: {product.merchant_id}
-                </span>
-              </div>
-
-              <div className="price">
-                <small>CURRENT PRICE</small>
-
-                <strong>
-                  ₹{currentPrice.toLocaleString("en-IN")}
-                </strong>
-              </div>
-            </div>
-
-            <div className="authority-box">
-              <div className="authority-title">
-                <span>🛡</span>
-
-                <strong>Authority Envelope</strong>
-              </div>
-
-              <div className="authority-grid">
-                <div>
-                  <span>Maximum allowed</span>
-
-                  <strong>
-                    ₹
-                    {PRODUCT.authorityLimit.toLocaleString(
-                      "en-IN"
-                    )}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>Authorized price</span>
-
-                  <strong>
-                    ₹
-                    {authorizedPrice.toLocaleString(
-                      "en-IN"
-                    )}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>Merchant</span>
-
-                  <strong>
-                    {product.merchant_id}
-                  </strong>
-                </div>
-
-                <div>
-                  <span>Authority ID</span>
-
-                  <strong>
-                    {PRODUCT.authorityId}
-                  </strong>
-                </div>
-              </div>
-            </div>
-
-            {priceChanged && (
-              <div className="warning">
-                <div className="warning-icon">!</div>
-
-                <div>
-                  <strong>
-                    Price changed — payment blocked
-                  </strong>
-
-                  <p>
-                    Authorized at ₹
-                    {authorizedPrice.toLocaleString(
-                      "en-IN"
-                    )}
-                    , but the merchant now charges ₹
-                    {currentPrice.toLocaleString(
-                      "en-IN"
-                    )}
-                    .
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {decision === "ALLOW" &&
-              transactionId &&
-              !priceChanged && (
-                <div className="success">
-                  <div className="success-icon">✓</div>
-
-                  <div>
-                    <strong>
-                      Transaction revalidated
-                    </strong>
-
-                    <p>
-                      The current merchant state still
-                      matches the authority envelope.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-            {reasons.length > 0 && (
-              <div className="reason-box">
-                <strong>
-                  AgentGuard decision reasons
-                </strong>
-
-                <ul>
-                  {reasons.map((reason, index) => (
-                    <li key={index}>{reason}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {error && (
-              <div className="error-box">
-                {error}
-              </div>
-            )}
-
-            <div className="actions">
-              {!transactionId ? (
-                <button
-                  className="primary-button"
-                  onClick={
-                    agentResult
-                      ? executePayment
-                      : startCheckout
-                  }
-                  disabled={loading || agentLoading}
-                >
-                  {loading
-                    ? "Processing..."
-                    : agentResult
-                      ? "Pay ₹" +
-                        authorizedPrice.toLocaleString(
-                          "en-IN"
-                        )
-                      : "Authorize Checkout"}
-                </button>
-              ) : (
-                <>
-                  {!razorpayOrderId && (
-                    <button
-                      className="primary-button"
-                      onClick={executePayment}
-                      disabled={loading || decision === "BLOCKED"}
-                    >
-                      {loading
-                        ? "Processing..."
-                        : "Pay ₹" +
-                          authorizedPrice.toLocaleString(
-                            "en-IN"
-                          )}
-                    </button>
-                  )}
-
-                  {razorpayOrderId && (
-                    <button
-                      className="primary-button"
-                      onClick={openCheckout}
-                      disabled={loading || decision === "PAYMENT_VERIFIED"}
-                    >
-                      {loading
-                        ? "Verifying..."
-                        : decision === "PAYMENT_VERIFIED"
-                          ? "Payment verified"
-                          : simulated
-                            ? "Complete simulated checkout"
-                            : "Open Razorpay Checkout"}
-                    </button>
-                  )}
-
-                  <button
-                    className="secondary-button"
-                    onClick={resetDemo}
-                  >
-                    Reset Demo
-                  </button>
-                </>
-              )}
-            </div>
-
-            {razorpayOrderId && (
-              <div className="transaction-id">
-                Payment order{" "}
-                <code>{razorpayOrderId}</code>
-              </div>
-            )}
-
-            {transactionId && (
-              <div className="transaction-id">
-                Transaction{" "}
-                <code>{transactionId}</code>
-              </div>
-            )}
-          </section>
-
-          {/* =====================================================
-              MERCHANT SIMULATOR
-          ====================================================== */}
-          <section className="card merchant-card">
-            <div className="card-header">
-              <div>
-                <span className="card-label">
-                  MERCHANT SIMULATOR
-                </span>
-
-                <h2>Change the merchant state</h2>
-              </div>
-
-              <span className="simulator-tag">
-                TEST MODE
-              </span>
-            </div>
-
-            <p className="merchant-description">
-              Simulate a merchant changing the price after
-              the agent has already received authorization.
-              AgentGuard must detect the stale authorization
-              before money moves.
-            </p>
-
-            <div className="merchant-product">
-              <div>
-                <span>Running Shoes</span>
-
-                <strong>
-                  ₹{currentPrice.toLocaleString("en-IN")}
-                </strong>
-              </div>
-            </div>
-
-            <label htmlFor="merchant-price">
-              New merchant price
-            </label>
-
-            <div className="price-input">
-              <span>₹</span>
-
-              <input
-                id="merchant-price"
-                type="number"
-                min="1"
-                value={merchantPrice}
-                onChange={(event) =>
-                  setMerchantPrice(event.target.value)
-                }
-              />
-            </div>
-
-            <button
-              className="merchant-button"
-              onClick={updateMerchantPrice}
-              disabled={merchantLoading}
-            >
-              {merchantLoading
-                ? "Updating..."
-                : "Update Merchant Price"}
-            </button>
-
-            <div className="demo-hint">
-              <strong>🔥 Try the attack path</strong>
-
-              <ol>
-                <li>
-                  Ask the agent to buy size-9 shoes under
-                  ₹4,000.
-                </li>
-
-                <li>
-                  Agent authorizes the ₹3,499 proposal.
-                </li>
-
-                <li>
-                  Change merchant price to ₹4,799.
-                </li>
-
-                <li>
-                  Watch AgentGuard detect the mismatch.
-                </li>
-
-                <li>
-                  Try to pay — the backend blocks it.
-                </li>
-              </ol>
-            </div>
-          </section>
-        </div>
-
-
+    <>
+      {me.payment_provider === "simulated" && (
+        <p className="notice">Payments are simulated. No money moves.</p>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      <Products products={data.products} act={act} />
+      <Limits
+        limits={data.limits}
+        products={data.products}
+        now={data.at}
+        act={act}
+        onHistory={setHistoryOf}
+      />
+      <Buy limits={data.limits} now={data.at} act={act} payFor={payFor} />
+      <Purchases purchases={data.purchases} nameOf={nameOf} payFor={payFor} />
+      <Keys keys={data.keys} limits={data.limits} now={data.at} act={act} />
+      {history && (
         <AuditTrail
-          authorityId={PRODUCT.authorityId}
-          version={auditVersion}
+          authorityId={history}
+          limits={data.limits}
+          onChoose={setHistoryOf}
+          version={version}
         />
-
-        {/* =====================================================
-            SECURITY EVALUATION
-        ====================================================== */}
-        <section className="security-evaluation">
-          <div className="section-header">
-            <div>
-              <span className="eyebrow">SECURITY EVALUATION</span>
-              <h2>What happens when the agent crosses the boundary?</h2>
-              <p>
-                AgentGuard revalidates delegated authority against fresh
-                merchant state before money moves.
-              </p>
-            </div>
-          </div>
-
-          <div className="security-grid">
-            <SecurityScenario
-              status="allowed"
-              title="Valid purchase"
-              detail="₹3,499 within ₹4,000 authority"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Price changed"
-              detail="₹3,499 → ₹4,799"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Over-authority amount"
-              detail="Agent proposes ₹5,000"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Unauthorized merchant"
-              detail="Merchant binding violated"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Unauthorized product"
-              detail="Product binding violated"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Inventory unavailable"
-              detail="Available inventory: 0"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Expired authority"
-              detail="Delegated authority expired"
-            />
-            <SecurityScenario
-              status="blocked"
-              title="Unauthorized execution"
-              detail="Transaction was not AUTHORIZED"
-            />
-          </div>
-        </section>
-
-        {/* =====================================================
-            MONEY MOVEMENT CONTROL
-        ====================================================== */}
-        <section className="flow-card">
-          <div className="flow-title">
-            <span className="card-label">
-              MONEY MOVEMENT CONTROL
-            </span>
-
-            <h2>What happens before payment?</h2>
-          </div>
-
-          <div className="flow">
-            <FlowStep
-              number="01"
-              title="AI proposes"
-              description="Natural-language intent becomes a transaction proposal."
-              active
-            />
-
-            <div className="flow-line"></div>
-
-            <FlowStep
-              number="02"
-              title="Authority check"
-              description="Action, merchant, product and amount are bounded."
-              active={!!transactionId}
-            />
-
-            <div className="flow-line"></div>
-
-            <FlowStep
-              number="03"
-              title="Final revalidation"
-              description="Fresh merchant state is checked immediately before payment."
-              active={
-                decision === "ALLOW" ||
-                decision === "EXECUTING" ||
-                decision === "PAYMENT_VERIFIED" ||
-                decision === "BLOCK" ||
-                decision === "BLOCKED"
-              }
-            />
-
-            <div className="flow-line"></div>
-
-            <FlowStep
-              number="04"
-              title="Payment"
-              description="Only a valid, freshly revalidated transaction can execute."
-              active={
-                decision === "EXECUTING" ||
-                decision === "PAYMENT_VERIFIED"
-              }
-            />
-          </div>
-        </section>
-      </main>
-
-      <footer>
-        <span>AgentGuard v1.0.0</span>
-
-        <span>
-          Every money action is bounded, explainable and gated.
-        </span>
-      </footer>
-    </div>
-  );
-}
-
-
-function SecurityScenario({
-  status,
-  title,
-  detail,
-}) {
-  const isAllowed = status === "allowed";
-
-  return (
-    <div className={`security-scenario ${status}`}>
-      <div className="scenario-status">
-        <span className="status-dot"></span>
-        <span>{isAllowed ? "ALLOWED" : "BLOCKED"}</span>
-      </div>
-
-      <strong>{title}</strong>
-      <p>{detail}</p>
-    </div>
-  );
-}
-
-function FlowStep({
-  number,
-  title,
-  description,
-  active,
-}) {
-  return (
-    <div
-      className={`flow-step ${
-        active ? "active" : ""
-      }`}
-    >
-      <div className="flow-number">
-        {number}
-      </div>
-
-      <strong>{title}</strong>
-
-      <p>{description}</p>
-    </div>
+      )}
+    </>
   );
 }

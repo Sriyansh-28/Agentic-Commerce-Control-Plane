@@ -45,6 +45,8 @@ Money = Annotated[
 Price = Annotated[Money, Field(ge=1, le=10_000_000, decimal_places=2)]
 Total = Annotated[Money, Field(gt=0, lt=10_000_000_000, decimal_places=2)]
 
+Stock = Annotated[int, Field(ge=0, le=2_147_483_647)]  # the column's limit
+
 
 class ActionType(str, Enum):
     PURCHASE = "PURCHASE"
@@ -125,14 +127,21 @@ class MerchantProduct(BaseModel):
     product_id: Identifier
     merchant_id: Identifier
 
-    name: str
-    category: str
+    name: Identifier
+    category: Identifier
 
     price: Price
     currency: str = "INR"
 
     available_sizes: list[int] = Field(default_factory=list)
-    inventory: int = Field(ge=0)
+    inventory: Stock
+
+
+class AuthorityStatus(AuthorityEnvelope):
+    """An authority as the owner sees it."""
+
+    product_name: str
+    spent: Money
 
 
 class PolicyDecision(str, Enum):

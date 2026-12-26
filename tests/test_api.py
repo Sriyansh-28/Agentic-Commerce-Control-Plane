@@ -6,78 +6,6 @@ from backend.data import repository as repo
 from backend.data.database import transaction
 
 
-def session(client):
-    body = client.post("/demo/session").json()
-    return body, {"Authorization": f"Bearer {body['api_key']}"}
-
-
-def test_demo_attack_path_end_to_end(client):
-    demo, headers = session(client)
-    product_id = demo["product"]["product_id"]
-    proposed = client.post(
-        "/agent/purchase",
-        json={
-            "request": "Buy size-9 running shoes under ₹4,000",
-            "authority_id": demo["authority"]["authority_id"],
-            "product_ids": [product_id],
-        },
-        headers=headers,
-    ).json()
-    assert proposed["state"] == "AUTHORIZED"
-
-    client.post(
-        f"/merchant/products/{product_id}/price", json={"price": 4799}, headers=headers
-    )
-    result = client.post(
-        "/transactions/execute",
-        json={"transaction_id": proposed["transaction_id"]},
-        headers=headers,
-    )
-    assert result.status_code == 200
-    assert result.json()["state"] == "BLOCKED"
-
-
-def test_demo_agent_key_cannot_change_the_price(client):
-    demo, _ = session(client)
-    headers = {"Authorization": f"Bearer {demo['agent_api_key']}"}
-    me = client.get("/me", headers=headers).json()
-    assert me["roles"] == ["agent"]
-    assert me["agent_id"] == demo["authority"]["agent_id"]
-    response = client.post(
-        f"/merchant/products/{demo['product']['product_id']}/price",
-        json={"price": 1},
-        headers=headers,
-    )
-    assert response.status_code == 403
-
-
-def test_demo_visitors_are_isolated(client):
-    first, _ = session(client)
-    _, second_headers = session(client)
-    response = client.post(
-        f"/merchant/products/{first['product']['product_id']}/price",
-        json={"price": 1},
-        headers=second_headers,
-    )
-    assert response.status_code == 404
-
-
-def test_demo_sessions_are_rate_limited(client):
-    codes = [client.post("/demo/session").status_code for _ in range(21)]
-    assert codes == [201] * 20 + [429]
-
-
-def test_forwarded_header_cannot_dodge_the_limit(client):
-    """Ignored unless the deployment says how many proxies it trusts."""
-    codes = [
-        client.post(
-            "/demo/session", headers={"X-Forwarded-For": f"10.0.0.{n}"}
-        ).status_code
-        for n in range(21)
-    ]
-    assert codes[-1] == 429
-
-
 def test_unreadable_request_gets_a_clear_error(client, world):
     response = client.post(
         "/agent/purchase",
@@ -214,17 +142,3 @@ def test_production_refuses_unsafe_settings():
         Settings(environment="production", audit_hmac_key=DEV_AUDIT_KEY, _env_file=None)
     with pytest.raises(ValidationError, match="RAZORPAY_KEY_ID"):
         Settings(payment_provider="razorpay", razorpay_key_id=None, _env_file=None)
-
-
-def test_public_demo_refuses_live_payment_keys():
-    """Visitors are anonymous, so the demo may never charge a real card."""
-    razorpay = {
-        "payment_provider": "razorpay",
-        "razorpay_key_secret": "x",
-        "razorpay_webhook_secret": "x",
-        "_env_file": None,
-    }
-    with pytest.raises(ValidationError, match="test keys"):
-        Settings(demo_enabled=True, razorpay_key_id="rzp_live_x", **razorpay)
-    Settings(demo_enabled=True, razorpay_key_id="rzp_test_x", **razorpay)
-    Settings(demo_enabled=False, razorpay_key_id="rzp_live_x", **razorpay)

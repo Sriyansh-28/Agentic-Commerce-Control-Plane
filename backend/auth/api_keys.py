@@ -85,6 +85,15 @@ def create_key(
     return key_id, f"ag_{key_id}_{secret}"
 
 
+def list_keys(connection: Connection, limit: int = 200) -> list[dict]:
+    """Every key, without anything that could be used to sign in."""
+    shown = [c for c in api_keys.c if c.name != "secret_hash"]
+    rows = connection.execute(
+        select(*shown).order_by(api_keys.c.created_at.desc()).limit(limit)
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
 def revoke_key(connection: Connection, key_id: str) -> None:
     result = connection.execute(
         update(api_keys)

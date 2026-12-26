@@ -1,18 +1,23 @@
-"""Walk the demo through a real deployment. Standard library only.
+"""Check a real deployment. Standard library only.
 
-python scripts/smoke.py https://your-app.vercel.app/api
+    python scripts/smoke.py https://your-app.vercel.app/api
+
+Without a key it checks that the app is up and lets nobody in. With an owner key
+in AGENTGUARD_ADMIN_KEY it also buys something. That needs simulated payments. It
+adds a product called "Smoke test", then revokes the limit and key it used.
 """
 
 import json
+import os
+import secrets
 import sys
 import urllib.error
 import urllib.request
 
 base = sys.argv[1].rstrip("/")
-key = None
 
 
-def call(path, body=None, method="POST"):
+def call(path, body=None, method="POST", key=None):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -31,56 +36,108 @@ def expect(label, actual, wanted):
     print(f"ok    {label}")
 
 
-def propose(session):
+expect("database is ready", call("/readyz", method="GET")[0], 200)
+expect("no key, no purchase", call("/transactions/execute", {})[0], 401)
+expect("no key, no list", call("/admin/products", method="GET")[0], 401)
+expect("nobody is handed a key", call("/demo/session")[0], 404)
+
+owner = os.environ.get("AGENTGUARD_ADMIN_KEY")
+if not owner:
+    print("skip  buying something: AGENTGUARD_ADMIN_KEY is not set")
+    sys.exit()
+
+status, me = call("/me", method="GET", key=owner)
+expect("the owner key works", (status, me.get("roles")), (200, ["admin"]))
+expect("payments are simulated", me["payment_provider"], "simulated")
+
+tag = secrets.token_hex(4)
+product_id = f"smoke_{tag}"
+status, _ = call(
+    "/admin/products",
+    {
+        "product_id": product_id,
+        "merchant_id": "smoke",
+        "name": "Smoke test",
+        "category": "test",
+        "price": 499.5,
+        "inventory": 5,
+    },
+    key=owner,
+)
+expect("owner adds a product", status, 201)
+_, limit = call(
+    "/admin/authorities",
+    {"agent_id": f"smoke_{tag}", "product_id": product_id, "max_amount": 750.75},
+    key=owner,
+)
+authority_id = limit["authority_id"]
+_, issued = call(
+    "/admin/keys",
+    {
+        "name": "smoke",
+        "roles": ["agent"],
+        "agent_id": f"smoke_{tag}",
+        "valid_days": 1,
+    },
+    key=owner,
+)
+agent = issued["api_key"]
+price_path = f"/merchant/products/{product_id}/price"
+
+
+def propose():
     _, result = call(
         "/agent/purchase",
         {
-            "request": "Buy size-9 running shoes under ₹4,000",
-            "authority_id": session["authority"]["authority_id"],
-            "product_ids": [session["product"]["product_id"]],
+            "request": "Buy the smoke test under ₹600",
+            "authority_id": authority_id,
+            "product_ids": [product_id],
         },
+        key=agent,
     )
     expect("agent proposal is authorized", result.get("state"), "AUTHORIZED")
     return {"transaction_id": result["transaction_id"]}
 
 
-expect("database is ready", call("/readyz", method="GET")[0], 200)
-expect("no key, no access", call("/transactions/execute", {})[0], 401)
+try:
+    expect("agent cannot set prices", call(price_path, {"price": 1}, key=agent)[0], 403)
 
-_, session = call("/demo/session")
-key = session["api_key"]
-price_path = f"/merchant/products/{session['product']['product_id']}/price"
+    stale = propose()
+    call(price_path, {"price": 500}, key=owner)
+    _, blocked = call("/transactions/execute", stale, key=agent)
+    expect("changed price is blocked", blocked.get("state"), "BLOCKED")
+    call(price_path, {"price": 499.5}, key=owner)
 
-stale = propose(session)
-call(price_path, {"price": 4799})
-blocked = call("/transactions/execute", stale)
-expect("changed price is blocked", (blocked[0], blocked[1]["state"]), (200, "BLOCKED"))
-call(price_path, {"price": 3499})
-
-paid = propose(session)
-_, result = call("/transactions/execute", paid)
-expect("valid purchase creates an order", result.get("state"), "EXECUTING")
-
-extra = call(
-    "/transactions/start",
-    {
-        "authority_id": session["authority"]["authority_id"],
-        "proposal": {
-            "action": "PURCHASE",
-            "product_id": session["product"]["product_id"],
-            "merchant_id": session["product"]["merchant_id"],
-            "amount": 3499,
+    paid = propose()
+    _, order = call("/transactions/execute", paid, key=agent)
+    expect(
+        "order is for the exact paise",
+        (order.get("state"), order.get("amount")),
+        ("EXECUTING", 49950),
+    )
+    _, extra = call(
+        "/transactions/start",
+        {
+            "authority_id": authority_id,
+            "proposal": {
+                "action": "PURCHASE",
+                "product_id": product_id,
+                "merchant_id": "smoke",
+                "amount": 499.5,
+            },
         },
-    },
-)[1]
-expect("budget cannot be spent twice", extra["state"], "BLOCKED")
+        key=agent,
+    )
+    expect("budget cannot be spent twice", extra.get("state"), "BLOCKED")
 
-if session["provider"] == "simulated":
-    _, checkout = call("/demo/checkout", paid)
-    _, verified = call("/transactions/verify-payment", paid | checkout)
-    expect("checkout signature is verified", verified["state"], "PAYMENT_VERIFIED")
+    _, checkout = call("/simulated/checkout", paid, key=agent)
+    _, verified = call("/transactions/verify-payment", paid | checkout, key=agent)
+    expect("checkout is verified", verified.get("state"), "PAYMENT_VERIFIED")
 
-_, audit = call(
-    f"/audit/authorities/{session['authority']['authority_id']}", method="GET"
-)
-expect("audit chain is intact", audit["integrity"]["valid"], True)
+    _, audit = call(f"/audit/authorities/{authority_id}", method="GET", key=agent)
+    expect("audit chain is intact", audit["integrity"]["valid"], True)
+finally:
+    call(f"/admin/authorities/{authority_id}/revoke", key=owner)
+    call(f"/admin/keys/{issued['key_id']}/revoke", key=owner)
+    call(f"/merchant/products/{product_id}/stock", {"inventory": 0}, key=owner)
+expect("a revoked key is refused", call("/me", method="GET", key=agent)[0], 401)

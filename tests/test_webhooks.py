@@ -52,7 +52,9 @@ def test_capture_after_checkout_verification(client, world, paid):
     """Used to be refused, so a paid order never reached CAPTURED cleanly."""
     transaction_id, order_id = paid
     result = client.post(
-        "/demo/checkout", json={"transaction_id": transaction_id}, headers=world.agent
+        "/simulated/checkout",
+        json={"transaction_id": transaction_id},
+        headers=world.agent,
     ).json()
     client.post(
         "/transactions/verify-payment",

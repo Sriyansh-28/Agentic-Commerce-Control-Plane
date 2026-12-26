@@ -15,6 +15,7 @@ from backend.data.tables import authorities, products, transactions
 from backend.errors import NotFound
 from backend.guardrails.schemas import (
     AuthorityEnvelope,
+    AuthorityStatus,
     MerchantProduct,
     Transaction,
     TransactionProposal,
@@ -58,9 +59,26 @@ def get_products(
     return [MerchantProduct(**row) for row in rows]
 
 
+def list_products(connection: Connection, limit: int = 200) -> list[MerchantProduct]:
+    rows = connection.execute(
+        select(products)
+        .order_by(products.c.created_at.desc(), products.c.product_id)
+        .limit(limit)
+    ).mappings()
+    return [MerchantProduct(**row) for row in rows]
+
+
 def set_price(connection: Connection, product_id: str, price: Decimal) -> None:
     connection.execute(
         update(products).where(products.c.product_id == product_id).values(price=price)
+    )
+
+
+def set_inventory(connection: Connection, product_id: str, inventory: int) -> None:
+    connection.execute(
+        update(products)
+        .where(products.c.product_id == product_id)
+        .values(inventory=inventory)
     )
 
 
@@ -91,14 +109,31 @@ def revoke_authority(connection: Connection, authority_id: str) -> None:
     )
 
 
+def _spent(authority_id):
+    return select(func.coalesce(func.sum(transactions.c.amount), 0)).where(
+        transactions.c.authority_id == authority_id,
+        transactions.c.state.in_([s.value for s in HOLDS_BUDGET]),
+    )
+
+
 def spent_under(connection: Connection, authority_id: str) -> Decimal:
     """Money already committed. Only reliable while the authority is locked."""
-    return connection.execute(
-        select(func.coalesce(func.sum(transactions.c.amount), 0)).where(
-            transactions.c.authority_id == authority_id,
-            transactions.c.state.in_([s.value for s in HOLDS_BUDGET]),
+    return connection.execute(_spent(authority_id)).scalar_one()
+
+
+def list_authorities(connection: Connection, limit: int = 200) -> list[AuthorityStatus]:
+    """For display. The policy check reads spent_under() under a lock instead."""
+    rows = connection.execute(
+        select(
+            authorities,
+            products.c.name.label("product_name"),
+            _spent(authorities.c.authority_id).scalar_subquery().label("spent"),
         )
-    ).scalar_one()
+        .join(products, products.c.product_id == authorities.c.product_id)
+        .order_by(authorities.c.created_at.desc(), authorities.c.authority_id)
+        .limit(limit)
+    ).mappings()
+    return [AuthorityStatus(**row) for row in rows]
 
 
 def _to_transaction(row) -> Transaction:
@@ -135,6 +170,15 @@ def get_transaction(
     connection: Connection, transaction_id: str, lock: bool = False
 ) -> Transaction:
     return _to_transaction(_one(connection, transactions, transaction_id, lock))
+
+
+def list_transactions(connection: Connection, limit: int = 100) -> list[Transaction]:
+    rows = connection.execute(
+        select(transactions)
+        .order_by(transactions.c.created_at.desc(), transactions.c.transaction_id)
+        .limit(limit)
+    ).mappings()
+    return [_to_transaction(row) for row in rows]
 
 
 def find_by_order(connection: Connection, order_id: str) -> Transaction | None:

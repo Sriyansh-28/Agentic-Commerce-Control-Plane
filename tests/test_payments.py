@@ -208,7 +208,9 @@ def test_order_for_the_wrong_amount_needs_review(client, world, use_provider):
 
 def checkout(client, world, transaction_id):
     return client.post(
-        "/demo/checkout", json={"transaction_id": transaction_id}, headers=world.agent
+        "/simulated/checkout",
+        json={"transaction_id": transaction_id},
+        headers=world.agent,
     ).json()
 
 

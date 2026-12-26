@@ -10,7 +10,6 @@ os.environ["DATABASE_URL"] = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql://agentguard:agentguard@localhost:5432/agentguard_test",
 )
-os.environ["DEMO_ENABLED"] = "true"
 os.environ["PAYMENT_PROVIDER"] = "simulated"
 os.environ["RAZORPAY_WEBHOOK_SECRET"] = "webhook-test-secret"
 os.environ["GEMINI_API_KEY"] = ""  # tests never call a real model

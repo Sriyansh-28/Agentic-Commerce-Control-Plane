@@ -27,16 +27,9 @@ class Settings(BaseSettings):
     razorpay_webhook_secret: SecretStr | None = None
     payment_timeout_seconds: float = Field(default=8.0, gt=0)
 
-    demo_enabled: bool = False
-    demo_session_minutes: int = Field(default=60, gt=0)
-    demo_sessions_per_ip_per_hour: int = Field(default=20, gt=0)
     # Per API key: every request, and the ones that may call the LLM.
     requests_per_minute: int = Field(default=60, gt=0)
     agent_requests_per_minute: int = Field(default=20, gt=0)
-
-    # Number of proxies in front of the app that append to X-Forwarded-For.
-    # 0 means the header is ignored, because anyone can send it.
-    trusted_proxy_hops: int = Field(default=0, ge=0)
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -69,9 +62,6 @@ class Settings(BaseSettings):
                     "PAYMENT_PROVIDER=razorpay also needs "
                     + ", ".join(m.upper() for m in missing)
                 )
-            # Demo visitors are anonymous, so they must never reach real money.
-            if self.demo_enabled and not self.razorpay_key_id.startswith("rzp_test_"):
-                raise ValueError("DEMO_ENABLED=true needs Razorpay test keys.")
 
         if self.environment == "production":
             key = self.audit_hmac_key.get_secret_value()
