@@ -6,8 +6,8 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import text
 
-from backend.agent.intent_parser import parse_user_intent
 from backend.data.database import transaction
+from tests.test_intent_parser import parse
 
 AMOUNTS = [1, 1.01, 499.5, 999.99, 3499, 123456.78, 9999999.99, 10_000_000]
 
@@ -141,4 +141,4 @@ def test_whole_amounts_still_look_the_same(client, world):
     ],
 )
 def test_budget_wording(words, rupees):
-    assert parse_user_intent(f"Buy shoes {words}").max_amount == Decimal(rupees)
+    assert parse(f"Buy shoes {words}").max_amount == Decimal(rupees)

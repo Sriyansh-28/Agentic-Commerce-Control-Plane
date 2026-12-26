@@ -83,14 +83,16 @@ def propose_from_text(
     with db_transaction() as connection:
         authority = repo.get_authority(connection, authority_id)
         principal.must_own_agent(authority.agent_id)
+        catalogue = repo.get_products(connection, product_ids)
 
     # The LLM call happens with no database transaction open.
     try:
-        intent = parse_user_intent(request)
+        intent = parse_user_intent(request, catalogue)
     except ValueError as exc:
         raise AgentGuardError(str(exc)) from exc
 
     with db_transaction() as connection:
+        # Read again: a price can change while the model is thinking.
         candidates = repo.get_products(connection, product_ids)
         try:
             product = find_matching_product(intent, candidates)

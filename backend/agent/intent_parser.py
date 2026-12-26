@@ -5,7 +5,8 @@ from decimal import ROUND_DOWN, Decimal
 
 from dotenv import load_dotenv
 
-from backend.guardrails.schemas import UserIntent
+from backend.agent.words import overlap
+from backend.guardrails.schemas import MerchantProduct, UserIntent
 
 load_dotenv()
 
@@ -16,12 +17,14 @@ MAX_BUDGET = Decimal(10**12)
 MULTIPLIERS = {"": 1, "k": 1_000, "thousand": 1_000, "lakh": 100_000, "crore": 10**7}
 
 
-def parse_user_intent(request: str) -> UserIntent:
+def parse_user_intent(request: str, products: list[MerchantProduct]) -> UserIntent:
     """
     Convert a natural-language shopping request into UserIntent.
 
     Gemini is used as the primary language-understanding layer.
     The deterministic parser remains as a fallback.
+
+    The category always comes from `products`, so a request cannot invent one.
 
     IMPORTANT:
     This function only interprets the user's request.
@@ -37,7 +40,9 @@ def parse_user_intent(request: str) -> UserIntent:
         try:
             from backend.agent.llm_client import parse_intent_with_gemini
 
-            return parse_intent_with_gemini(normalized_request)
+            return parse_intent_with_gemini(
+                normalized_request, sorted({p.category for p in products})
+            )
 
         except Exception as exc:
             # Type only: the provider's message can echo the user's text.
@@ -45,11 +50,12 @@ def parse_user_intent(request: str) -> UserIntent:
                 "intent_llm_fallback", extra={"error_type": type(exc).__name__}
             )
 
-    return _parse_user_intent_deterministically(normalized_request)
+    return _parse_user_intent_deterministically(normalized_request, products)
 
 
 def _parse_user_intent_deterministically(
     request: str,
+    products: list[MerchantProduct],
 ) -> UserIntent:
     """
     Deterministic fallback parser.
@@ -57,7 +63,7 @@ def _parse_user_intent_deterministically(
     Used only when Gemini is unavailable or fails.
     """
 
-    category = _extract_category(request)
+    category = _extract_category(request, products)
     size = _extract_size(request)
     max_amount = _extract_max_amount(request)
 
@@ -70,27 +76,18 @@ def _parse_user_intent_deterministically(
     )
 
 
-def _extract_category(request: str) -> str:
+def _extract_category(request: str, products: list[MerchantProduct]) -> str:
     """
-    Extract the product category from the shopping request.
+    Pick the category whose product shares the most words with the request.
     """
 
-    normalized = request.lower()
-
-    category_patterns = {
-        "shoes": [
-            r"\brunning shoes?\b",
-            r"\bshoes?\b",
-            r"\bfootwear\b",
-        ],
-    }
-
-    for category, patterns in category_patterns.items():
-        for pattern in patterns:
-            if re.search(pattern, normalized):
-                return category
-
-    raise ValueError("Could not determine the product category from the request.")
+    best = max(products, key=lambda p: overlap(request, p), default=None)
+    if best is None or overlap(request, best) == 0:
+        raise ValueError(
+            "Could not determine the product category from the request. "
+            "Mention the product by name."
+        )
+    return best.category
 
 
 def _extract_size(request: str) -> int | None:
