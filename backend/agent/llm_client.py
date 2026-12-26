@@ -1,4 +1,6 @@
+import json
 import os
+from decimal import Decimal
 
 from dotenv import load_dotenv
 from google import genai
@@ -15,26 +17,13 @@ class GeminiIntent(BaseModel):
         default=None,
         description="Explicit numeric product size, or null if not specified.",
     )
-    max_amount: int = Field(description="Maximum amount the user is willing to spend.")
+    max_amount: float = Field(
+        description="Maximum amount the user is willing to spend."
+    )
     currency: str = Field(description="Three-letter currency code, such as INR.")
 
 
-def _normalize_category(category: str) -> str:
-    normalized = category.strip().lower()
-
-    category_aliases = {
-        "running shoes": "shoes",
-        "running shoe": "shoes",
-        "footwear": "shoes",
-        "sneakers": "shoes",
-        "sneaker": "shoes",
-        "shoes": "shoes",
-    }
-
-    return category_aliases.get(normalized, normalized)
-
-
-def parse_intent_with_gemini(request: str) -> UserIntent:
+def parse_intent_with_gemini(request: str, categories: list[str]) -> UserIntent:
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
@@ -63,7 +52,8 @@ You do NOT invent products, prices, merchants, inventory, or spending limits.
 
 Extract exactly:
 
-- category: product category requested by the user
+- category: the one entry of ALLOWED CATEGORIES that fits the request,
+  or an empty string if none does
 - size: numeric product size if explicitly requested, otherwise null
 - max_amount: maximum amount the user is willing to spend
 - currency: three-letter currency code
@@ -85,6 +75,9 @@ Rules:
 
     prompt = f"""
 {system_instruction}
+
+ALLOWED CATEGORIES:
+{json.dumps(categories, ensure_ascii=False)}
 
 USER REQUEST:
 {request}
@@ -112,19 +105,13 @@ USER REQUEST:
     # Deterministic validation after LLM extraction
     # ---------------------------------------------------------
 
-    if not parsed.category.strip():
-        raise ValueError("Could not determine the product category from the request.")
-
-    normalized_category = _normalize_category(parsed.category)
-
-    # AgentGuard currently supports purchasing shoes.
-    # The LLM must not be able to expand the supported catalog.
-    supported_categories = {"shoes"}
-
-    if normalized_category not in supported_categories:
+    # The model may only choose from the merchant's own categories.
+    known = {category.lower(): category for category in categories}
+    category = known.get(parsed.category.strip().lower())
+    if category is None:
         raise ValueError(
-            f"Could not determine the product category: "
-            f"'{parsed.category}' is not supported."
+            "Could not determine the product category: "
+            f"'{parsed.category}' is not one of the merchant's."
         )
 
     if parsed.max_amount <= 0:
@@ -137,8 +124,8 @@ USER REQUEST:
 
     return UserIntent(
         request=request.strip(),
-        category=normalized_category,
+        category=category,
         size=parsed.size,
-        max_amount=parsed.max_amount,
+        max_amount=Decimal(str(round(parsed.max_amount, 2))),
         currency=parsed.currency.strip().upper(),
     )

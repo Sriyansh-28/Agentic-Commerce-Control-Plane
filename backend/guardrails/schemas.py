@@ -1,13 +1,51 @@
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
 from typing import Annotated
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    PlainSerializer,
+    model_validator,
+)
 
 # Blocked proposals are saved too, so everything an agent sends has a size limit.
 Identifier = Annotated[str, Field(min_length=1, max_length=100)]
 Currency = Annotated[str, Field(min_length=3, max_length=3)]
-Price = Annotated[int, Field(gt=0, le=10_000_000)]  # whole rupees
+
+
+def _shortest(amount: Decimal) -> Decimal:
+    """500.00 becomes 500, so whole amounts read the same as before paise."""
+    whole = amount.to_integral_value()
+    return whole if whole == amount else amount
+
+
+def json_amount(amount: Decimal) -> int | float:
+    return int(amount) if amount % 1 == 0 else float(amount)
+
+
+def rupees(amount: Decimal) -> str:
+    return f"₹{amount:.0f}" if amount % 1 == 0 else f"₹{amount:.2f}"
+
+
+def to_paise(amount: Decimal) -> int:
+    """What payment providers count in."""
+    return int(amount * 100)
+
+
+# Rupees, exact to the paisa. Decimal, because floats cannot hold 0.10.
+Money = Annotated[
+    Decimal,
+    AfterValidator(_shortest),
+    PlainSerializer(json_amount, when_used="json"),
+]
+# ₹1 is the smallest amount Razorpay accepts.
+Price = Annotated[Money, Field(ge=1, le=10_000_000, decimal_places=2)]
+Total = Annotated[Money, Field(gt=0, lt=10_000_000_000, decimal_places=2)]
+
+Stock = Annotated[int, Field(ge=0, le=2_147_483_647)]  # the column's limit
 
 
 class ActionType(str, Enum):
@@ -24,7 +62,7 @@ class UserIntent(BaseModel):
     request: str
     category: str
     size: int | None = None
-    max_amount: int = Field(gt=0)
+    max_amount: Money = Field(gt=0)
     currency: str = "INR"
 
 
@@ -38,7 +76,7 @@ class TransactionProposal(BaseModel):
     action: ActionType
     product_id: Identifier
     merchant_id: Identifier
-    amount: int = Field(gt=0)
+    amount: Total
     currency: Currency = "INR"
     quantity: int = Field(default=1, gt=0)
 
@@ -58,12 +96,12 @@ class AuthorityEnvelope(BaseModel):
     merchant_id: str
     product_id: str
 
-    max_amount: int = Field(gt=0)
+    max_amount: Price
     currency: str = "INR"
 
     # Most the agent may spend under this authority across all purchases.
     # Defaults to max_amount, i.e. one full-price purchase.
-    total_limit: int = Field(default=0, ge=0)
+    total_limit: Total | None = None
 
     requires_inventory: bool = True
 
@@ -72,7 +110,7 @@ class AuthorityEnvelope(BaseModel):
 
     @model_validator(mode="after")
     def default_total_limit(self) -> "AuthorityEnvelope":
-        if self.total_limit == 0:
+        if self.total_limit is None:
             self.total_limit = self.max_amount
         if self.total_limit < self.max_amount:
             raise ValueError("total_limit cannot be below max_amount.")
@@ -89,14 +127,21 @@ class MerchantProduct(BaseModel):
     product_id: Identifier
     merchant_id: Identifier
 
-    name: str
-    category: str
+    name: Identifier
+    category: Identifier
 
     price: Price
     currency: str = "INR"
 
     available_sizes: list[int] = Field(default_factory=list)
-    inventory: int = Field(ge=0)
+    inventory: Stock
+
+
+class AuthorityStatus(AuthorityEnvelope):
+    """An authority as the owner sees it."""
+
+    product_name: str
+    spent: Money
 
 
 class PolicyDecision(str, Enum):

@@ -18,7 +18,6 @@ services:
     command: ["alembic", "upgrade", "head"]
     environment: &env
       DATABASE_URL: postgresql://agentguard:agentguard@db:5432/agentguard
-      DEMO_ENABLED: "true"
     depends_on:
       db: { condition: service_healthy }
 

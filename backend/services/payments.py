@@ -29,6 +29,7 @@ from backend.guardrails.schemas import (
     MerchantProduct,
     PolicyDecision,
     Transaction,
+    to_paise,
 )
 from backend.guardrails.transaction import TransactionState as S
 from backend.ledger.audit_log import record_event
@@ -85,7 +86,7 @@ def _fail_and_release(
 def _save_order(
     connection: Connection, tx: Transaction, order: dict, actor: str
 ) -> Transaction:
-    if order["amount"] != tx.proposal.amount * 100:
+    if order["amount"] != to_paise(tx.proposal.amount):
         tx = repo.move_to(connection, tx, S.REVIEW, razorpay_order_id=order["id"])
         _audit(connection, tx, "ORDER_AMOUNT_MISMATCH", actor, order=order)
         return tx
@@ -107,7 +108,7 @@ def _order_response(tx: Transaction, provider: PaymentProvider) -> dict:
         "transaction_id": tx.transaction_id,
         "state": tx.state,
         "order_id": tx.razorpay_order_id,
-        "amount": tx.proposal.amount * 100,
+        "amount": to_paise(tx.proposal.amount),
         "currency": tx.proposal.currency,
         "provider": provider.name,
         "message": "Payment order created. Checkout can now be opened.",
@@ -341,7 +342,7 @@ def _record_capture(
         return tx
 
     as_expected = (
-        payment.get("amount") == tx.proposal.amount * 100
+        payment.get("amount") == to_paise(tx.proposal.amount)
         and payment.get("currency") == tx.proposal.currency
         and tx.state != S.FAILED.value
         and tx.razorpay_payment_id in (None, payment_id)

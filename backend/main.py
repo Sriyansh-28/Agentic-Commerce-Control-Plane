@@ -1,5 +1,3 @@
-import hashlib
-import hmac
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -14,7 +12,14 @@ from sqlalchemy import text
 from sqlalchemy.exc import DataError
 from starlette.concurrency import run_in_threadpool
 
-from backend.auth.api_keys import Principal, Role, create_key, require, revoke_key
+from backend.auth.api_keys import (
+    Principal,
+    Role,
+    create_key,
+    list_keys,
+    require,
+    revoke_key,
+)
 from backend.config import get_settings
 from backend.data import repository as repo
 from backend.data.database import transaction
@@ -25,6 +30,8 @@ from backend.guardrails.schemas import (
     Identifier,
     MerchantProduct,
     Price,
+    Stock,
+    Total,
     TransactionProposal,
 )
 from backend.ledger.audit_log import read_stream, record_event, verify_stream
@@ -35,7 +42,7 @@ from backend.observability import (
     request_id,
 )
 from backend.payments.provider import SimulatedProvider, get_provider
-from backend.services import demo, payments, purchases
+from backend.services import payments, purchases
 from backend.services.rate_limit import hit
 
 configure_logging()
@@ -111,11 +118,15 @@ class PriceUpdateRequest(BaseModel):
     price: Price
 
 
+class StockUpdateRequest(BaseModel):
+    inventory: Stock
+
+
 class AuthorityRequest(BaseModel):
     agent_id: Identifier
     product_id: Identifier
-    max_amount: int = Field(gt=0)
-    total_limit: int | None = Field(default=None, gt=0)
+    max_amount: Price
+    total_limit: Total | None = None
     valid_minutes: int = Field(default=1440, gt=0, le=60 * 24 * 30)
 
     @model_validator(mode="after")
@@ -163,12 +174,13 @@ def metrics(_: Principal = Depends(require(Role.AUDITOR))):
 
 @app.get("/me")
 def who_am_i(principal: Principal = Depends(require(*Role))):
-    """What the calling key may do. The MCP server uses it to refuse strong keys."""
+    """What the calling key may do, and whether payments are real."""
     return {
         "key_id": principal.key_id,
         "roles": sorted(role.value for role in principal.roles),
         "agent_id": principal.agent_id,
         "merchant_id": principal.merchant_id,
+        "payment_provider": settings.payment_provider,
     }
 
 
@@ -355,7 +367,56 @@ def update_price(
     }
 
 
+@app.post("/merchant/products/{product_id}/stock")
+def update_stock(
+    product_id: str,
+    body: StockUpdateRequest,
+    principal: Principal = Depends(require(Role.MERCHANT)),
+):
+    """Set how many are left to sell. Units already held by orders are not in it."""
+    with transaction() as connection:
+        product = repo.get_product(connection, product_id, lock=True)
+        principal.must_own_merchant(product.merchant_id)
+        repo.set_inventory(connection, product_id, body.inventory)
+        record_event(
+            connection,
+            stream=f"merchant:{product.merchant_id}",
+            event_type="STOCK_CHANGED",
+            actor=principal.key_id,
+            details={
+                "product_id": product_id,
+                "old_inventory": product.inventory,
+                "new_inventory": body.inventory,
+            },
+        )
+    return {"product_id": product_id, "inventory": body.inventory}
+
+
 # --- Admin ------------------------------------------------------------------
+
+
+@app.get("/admin/keys")
+def all_keys(_: Principal = Depends(require(Role.ADMIN))):
+    with transaction() as connection:
+        return list_keys(connection)
+
+
+@app.get("/admin/products")
+def all_products(_: Principal = Depends(require(Role.ADMIN))):
+    with transaction() as connection:
+        return repo.list_products(connection)
+
+
+@app.get("/admin/authorities")
+def all_authorities(_: Principal = Depends(require(Role.ADMIN))):
+    with transaction() as connection:
+        return repo.list_authorities(connection)
+
+
+@app.get("/admin/transactions")
+def all_transactions(_: Principal = Depends(require(Role.ADMIN))):
+    with transaction() as connection:
+        return repo.list_transactions(connection)
 
 
 @app.post("/admin/keys", status_code=201)
@@ -428,7 +489,7 @@ def create_authority(
             merchant_id=product.merchant_id,
             product_id=product.product_id,
             max_amount=body.max_amount,
-            total_limit=body.total_limit or body.max_amount,
+            total_limit=body.total_limit,
             currency=product.currency,
             expires_at=datetime.now(UTC) + timedelta(minutes=body.valid_minutes),
         )
@@ -480,39 +541,16 @@ def read_audit(
     return {"integrity": integrity, "events": events}
 
 
-# --- Public demo ------------------------------------------------------------
+# --- Simulated payments -----------------------------------------------------
 
 
-def _client_bucket(request: Request) -> str:
-    """Stable per-client label. Hashed, so no IP address is stored."""
-    address = request.client.host if request.client else "unknown"
-    hops = settings.trusted_proxy_hops
-    if hops:
-        chain = [
-            part.strip()
-            for part in request.headers.get("x-forwarded-for", "").split(",")
-            if part.strip()
-        ]
-        if len(chain) >= hops:
-            address = chain[-hops]
-    key = settings.audit_hmac_key.get_secret_value().encode()
-    return hmac.new(key, address.encode(), hashlib.sha256).hexdigest()[:32]
-
-
-@app.post("/demo/session", status_code=201)
-def start_demo(request: Request):
-    if not settings.demo_enabled:
-        raise NotFound("The demo is not enabled.")
-    return demo.create_session(_client_bucket(request))
-
-
-@app.post("/demo/checkout")
+@app.post("/simulated/checkout")
 def simulate_checkout(
     body: TransactionRequest, principal: Principal = Depends(require(Role.AGENT))
 ):
     """Stand-in for Razorpay Checkout. Exists only with the simulated provider."""
     provider = get_provider()
-    if not settings.demo_enabled or not isinstance(provider, SimulatedProvider):
+    if not isinstance(provider, SimulatedProvider):
         raise NotFound("Simulated checkout is not enabled.")
     tx = read_transaction(body.transaction_id, principal)
     if not tx.razorpay_order_id:

@@ -70,6 +70,7 @@ jobs:
       - name: Start the stack and buy something
         run: |
           docker compose up --build --detach --wait db api
-          python3 scripts/smoke.py http://127.0.0.1:8000
+          key=$(docker compose exec -T api python -m backend.cli create-admin --name ci)
+          AGENTGUARD_ADMIN_KEY=$key python3 scripts/smoke.py http://127.0.0.1:8000
       - if: failure()
         run: docker compose logs

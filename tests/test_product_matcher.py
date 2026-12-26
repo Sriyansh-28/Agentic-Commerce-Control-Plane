@@ -133,3 +133,22 @@ def test_lowest_priced_valid_product_is_selected():
 
     assert result.product_id == "shoe_cheaper"
     assert result.price == 3499
+
+
+def test_the_named_product_beats_a_cheaper_one_in_the_same_category():
+    jeans = create_product("p1", "Blue Jeans", "clothes", 1800)
+    shirt = create_product("p2", "White Shirt", "clothes", 300)
+    intent = create_intent("clothes", None, 2000).model_copy(
+        update={"request": "Buy blue jeans under 2000"}
+    )
+    assert find_matching_product(intent, [shirt, jeans]).product_id == "p1"
+
+
+def test_a_named_product_over_budget_is_not_swapped_for_another():
+    jeans = create_product("p1", "Blue Jeans", "clothes", 1800)
+    shirt = create_product("p2", "White Shirt", "clothes", 300)
+    intent = create_intent("clothes", None, 500).model_copy(
+        update={"request": "Buy blue jeans under 500"}
+    )
+    with pytest.raises(ValueError, match="No product matches"):
+        find_matching_product(intent, [shirt, jeans])

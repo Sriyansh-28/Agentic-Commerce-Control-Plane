@@ -4,7 +4,7 @@
 
 AgentGuard sits between an AI agent and a payment provider. The agent can suggest a purchase in plain language, but a rule-based check decides whether money may move, and it checks again right before payment.
 
-Live demo: https://agentguard-ochre.vercel.app
+It runs at https://agentguard-ochre.vercel.app. The app is private to its owner, so visitors see the sign-in page. To try it, [run your own](#run-it).
 
 ## The problem
 
@@ -43,7 +43,8 @@ If the process dies between steps 1 and 3, the hold stays and `reconcile` finds 
 | Edited, removed or reordered audit events are detected | `test_tampering_is_found` |
 | An agent cannot use another agent's authority or grant itself one | `test_auth.py` |
 | A runaway key is limited in both the number and the size of its requests | `test_one_key_cannot_flood_the_database`, `test_oversized_text_is_refused_before_it_is_stored` |
-| The public demo refuses to start with live Razorpay keys | `test_public_demo_refuses_live_payment_keys` |
+| Amounts are exact to the paisa, from ₹1 to ₹1 crore | `tests/test_amounts.py` |
+| Nobody gets a key without the owner | `test_nobody_gets_in_without_a_key` |
 
 ## Run it
 
@@ -51,9 +52,11 @@ With Docker:
 
 ```bash
 docker compose up --build          # API on :8000, Postgres on :5432
-python scripts/smoke.py http://127.0.0.1:8000
+docker compose exec api python -m backend.cli create-admin --name you
 cd frontend && npm ci && npm run dev   # UI on :5173
 ```
+
+The second command prints your owner key, once. Sign in with it, add a product, then add a limit for an agent. Payments are simulated until you set up Razorpay.
 
 Tests need Postgres, because row locks are what most of them check:
 
@@ -70,12 +73,12 @@ Send `Authorization: Bearer <key>`. Only a hash of each key is stored. A key can
 
 | Role | Can do |
 |---|---|
-| `admin` | Issue keys, create products, delegate and revoke authority |
+| `admin` | The owner. Everything below, plus keys, products and limits |
 | `agent` | Propose and execute under its own authorities |
-| `merchant` | Change prices of its own products |
+| `merchant` | Change the price and stock of its own products |
 | `auditor` | Read and verify the audit log, read metrics |
 
-Create the first admin with `python -m backend.cli create-admin --name you`. Visitors to the public demo each get a private sandbox and a key that expires after an hour.
+The first admin key comes from `python -m backend.cli create-admin --name you`. The web app keeps it only until you close the tab.
 
 ## Use it from an AI agent (MCP)
 
@@ -86,7 +89,7 @@ pip install -r requirements-mcp.txt
 claude mcp add agentguard --env AGENTGUARD_URL=http://127.0.0.1:8000 --env AGENTGUARD_API_KEY=<agent key> -- python /full/path/to/agentguard_mcp.py
 ```
 
-To try it, call `POST /demo/session` and use its `agent_api_key`. Then give the agent the authority ID and product ID from the same reply. The tests are in `tests/test_mcp.py`.
+Create the agent key in the web app, under **Agent keys**. The IDs the agent needs are there too. The tests are in `tests/test_mcp.py`.
 
 ## Deploy for free (Vercel + Neon)
 
@@ -96,9 +99,9 @@ To try it, call `POST /demo/session` and use its `agent_api_key`. Then give the 
 2. In Vercel, also set:
    `ENVIRONMENT=production`, `DATABASE_POOL=false`,
    `AUDIT_HMAC_KEY` (`python -c "import secrets; print(secrets.token_hex(32))"`),
-   `DEMO_ENABLED=true`, `TRUSTED_PROXY_HOPS=1`, `PAYMENT_PROVIDER=simulated`.
-3. From your machine, with `DATABASE_URL` set to the direct string, run `alembic upgrade head`.
-4. Run `vercel deploy --prod`, then `python scripts/smoke.py https://<your-app>.vercel.app/api`.
+   `PAYMENT_PROVIDER=simulated`.
+3. From your machine, with `DATABASE_URL` set to the direct string, run `alembic upgrade head`, then `python -m backend.cli create-admin --name you`.
+4. Run `vercel deploy --prod`, then `python scripts/smoke.py https://<your-app>.vercel.app/api`. With your owner key in `AGENTGUARD_ADMIN_KEY` it also makes a test purchase.
 
 Careful: `vercel env run` lets a local `.env` override the values from Vercel, so a command can end up using your local database without saying so.
 
@@ -119,11 +122,11 @@ Logs are JSON with a request ID, which is also in every error reply. Prometheus 
 
 | Run | Purchases/s | p50 | p95 | Errors |
 |---|---|---|---|---|
-| 1 worker | 25.4 | 33 ms | 77 ms | 0 |
-| 16 workers, separate authorities | 16.1 | 921 ms | 1357 ms | 0 |
-| 16 workers, one shared authority | 18.1 | 863 ms | 1150 ms | 0 |
+| 1 worker | 33.8 | 27 ms | 37 ms | 0 |
+| 16 workers, separate authorities | 38.5 | 401 ms | 538 ms | 0 |
+| 16 workers, one shared authority | 45.6 | 349 ms | 445 ms | 0 |
 
-Repeat runs differ by about 10%. Sharing one authority is no slower than using separate ones, so the row lock is not the limit. More workers lower the throughput here, and the cause has not been traced yet.
+Measured on 26 December 2026. Two days earlier the same laptop gave 25.4, 16.1 and 18.1, so read these as a rough size, not a benchmark. The cause of that gap has not been traced. Both times, sharing one authority was no slower than using separate ones, so the row lock is not the limit.
 
 ## Known limits
 
@@ -131,7 +134,9 @@ Repeat runs differ by about 10%. Sharing one authority is no slower than using s
 - An order that is never paid keeps its budget and stock held. There is no expiry job yet.
 - Revoking an authority stops new orders, but an order that already exists can still be paid.
 - Refunds are not handled.
-- Amounts are whole rupees.
-- The catalogue parser only knows shoes.
+- One purchase can be at most ₹1 crore. Razorpay may set a lower limit for your account.
+- Only rupees.
+- Without `GEMINI_API_KEY`, a request has to use a word from the product's name or category.
+- The web app shows the newest 200 products, limits and keys, and the newest 100 purchases. Products cannot be deleted.
 - `reconcile` has to be run by hand or by a scheduler.
 - `/metrics` counts one process, so on serverless hosts it is only a sample.
