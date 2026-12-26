@@ -1,0 +1,11 @@
+# Upload only what the app needs. Everything else stays on this machine.
+/*
+!/api
+!/backend
+!/frontend
+!/requirements.txt
+!/vercel.json
+__pycache__
+node_modules
+dist
+.env*

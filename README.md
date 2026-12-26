@@ -90,13 +90,17 @@ To try it, call `POST /demo/session` and use its `agent_api_key`. Then give the 
 
 ## Deploy for free (Vercel + Neon)
 
-1. Create a Neon project. Copy the **direct** and the **pooled** connection strings.
-2. From your machine, with `DATABASE_URL` set to the direct string, run `alembic upgrade head`.
-3. In Vercel, set:
-   `ENVIRONMENT=production`, `DATABASE_URL` (pooled), `DATABASE_POOL=false`,
+1. Link the project with `vercel link`, then add the database:
+   `vercel integration add neon --billing-plan free_v3 --meta region=iad1 --meta auth=false -e production -e preview --no-env-pull`.
+   This sets `DATABASE_URL` (pooled) and `DATABASE_URL_UNPOOLED` (direct) in Vercel. `iad1` is where Vercel runs functions by default.
+2. In Vercel, also set:
+   `ENVIRONMENT=production`, `DATABASE_POOL=false`,
    `AUDIT_HMAC_KEY` (`python -c "import secrets; print(secrets.token_hex(32))"`),
    `DEMO_ENABLED=true`, `TRUSTED_PROXY_HOPS=1`, `PAYMENT_PROVIDER=simulated`.
-4. Deploy, then run `python scripts/smoke.py https://<your-app>.vercel.app/api`.
+3. From your machine, with `DATABASE_URL` set to the direct string, run `alembic upgrade head`.
+4. Run `vercel deploy --prod`, then `python scripts/smoke.py https://<your-app>.vercel.app/api`.
+
+Careful: `vercel env run` lets a local `.env` override the values from Vercel, so a command can end up using your local database without saying so.
 
 For Razorpay test mode, set `PAYMENT_PROVIDER=razorpay` with its three keys, set `VITE_RAZORPAY_KEY_ID` for the frontend, and point a webhook for `payment.captured` and `payment.failed` at `/api/webhooks/razorpay`.
 
