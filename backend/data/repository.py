@@ -7,6 +7,8 @@ it in this order, or two requests can deadlock:
     authority -> product -> transaction -> audit head
 """
 
+from decimal import Decimal
+
 from sqlalchemy import Connection, Table, func, insert, select, update
 
 from backend.data.tables import authorities, products, transactions
@@ -56,7 +58,7 @@ def get_products(
     return [MerchantProduct(**row) for row in rows]
 
 
-def set_price(connection: Connection, product_id: str, price: int) -> None:
+def set_price(connection: Connection, product_id: str, price: Decimal) -> None:
     connection.execute(
         update(products).where(products.c.product_id == product_id).values(price=price)
     )
@@ -89,7 +91,7 @@ def revoke_authority(connection: Connection, authority_id: str) -> None:
     )
 
 
-def spent_under(connection: Connection, authority_id: str) -> int:
+def spent_under(connection: Connection, authority_id: str) -> Decimal:
     """Money already committed. Only reliable while the authority is locked."""
     return connection.execute(
         select(func.coalesce(func.sum(transactions.c.amount), 0)).where(

@@ -15,14 +15,22 @@ import hashlib
 import hmac
 import json
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import Connection, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from backend.config import get_settings
 from backend.data.tables import audit_events, audit_heads
+from backend.guardrails.schemas import json_amount
 
 GENESIS = "0" * 64
+
+
+def _plain(value):
+    if isinstance(value, Decimal):
+        return json_amount(value)
+    raise TypeError(f"{type(value).__name__} cannot go in the audit log.")
 
 
 def _event_hash(
@@ -77,6 +85,8 @@ def record_event(
         select(audit_heads).where(audit_heads.c.stream == stream).with_for_update()
     ).one()
 
+    # Hash what the database will hand back, or the check fails on read.
+    details = json.loads(json.dumps(details, default=_plain))
     seq = head.seq + 1
     occurred_at = datetime.now(UTC)
     digest = _event_hash(

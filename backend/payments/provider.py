@@ -7,6 +7,7 @@ budget has to stay held until reconciliation).
 
 import hashlib
 import hmac
+from decimal import Decimal
 from functools import lru_cache
 from typing import Protocol
 
@@ -14,6 +15,7 @@ import razorpay
 from razorpay.errors import BadRequestError
 
 from backend.config import get_settings
+from backend.guardrails.schemas import to_paise
 
 
 class ProviderRejected(Exception):
@@ -27,7 +29,9 @@ class ProviderUnknown(Exception):
 class PaymentProvider(Protocol):
     name: str
 
-    def create_order(self, *, amount: int, currency: str, transaction_id: str) -> dict:
+    def create_order(
+        self, *, amount: Decimal, currency: str, transaction_id: str
+    ) -> dict:
         """Create an order. `amount` is in rupees; returns {id, amount in paise}."""
 
     def find_order(self, transaction_id: str) -> dict | None: ...
@@ -50,11 +54,13 @@ class RazorpayProvider:
         self._timeout = timeout
         self._client = razorpay.Client(auth=(key_id, key_secret))
 
-    def create_order(self, *, amount: int, currency: str, transaction_id: str) -> dict:
+    def create_order(
+        self, *, amount: Decimal, currency: str, transaction_id: str
+    ) -> dict:
         try:
             order = self._client.order.create(
                 data={
-                    "amount": amount * 100,
+                    "amount": to_paise(amount),
                     "currency": currency,
                     "receipt": transaction_id,
                     "notes": {"transaction_id": transaction_id},
@@ -98,10 +104,12 @@ class SimulatedProvider:
     name = "simulated"
     secret = "simulated-provider-secret"  # noqa: S105  protects nothing
 
-    def create_order(self, *, amount: int, currency: str, transaction_id: str) -> dict:
+    def create_order(
+        self, *, amount: Decimal, currency: str, transaction_id: str
+    ) -> dict:
         return {
             "id": f"order_sim_{transaction_id.removeprefix('txn_')}",
-            "amount": amount * 100,
+            "amount": to_paise(amount),
             "status": "created",
         }
 

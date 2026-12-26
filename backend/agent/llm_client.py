@@ -1,4 +1,5 @@
 import os
+from decimal import Decimal
 
 from dotenv import load_dotenv
 from google import genai
@@ -15,7 +16,9 @@ class GeminiIntent(BaseModel):
         default=None,
         description="Explicit numeric product size, or null if not specified.",
     )
-    max_amount: int = Field(description="Maximum amount the user is willing to spend.")
+    max_amount: float = Field(
+        description="Maximum amount the user is willing to spend."
+    )
     currency: str = Field(description="Three-letter currency code, such as INR.")
 
 
@@ -139,6 +142,6 @@ USER REQUEST:
         request=request.strip(),
         category=normalized_category,
         size=parsed.size,
-        max_amount=parsed.max_amount,
+        max_amount=Decimal(str(round(parsed.max_amount, 2))),
         currency=parsed.currency.strip().upper(),
     )

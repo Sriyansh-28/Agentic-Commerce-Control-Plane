@@ -25,6 +25,7 @@ from backend.guardrails.schemas import (
     Identifier,
     MerchantProduct,
     Price,
+    Total,
     TransactionProposal,
 )
 from backend.ledger.audit_log import read_stream, record_event, verify_stream
@@ -114,8 +115,8 @@ class PriceUpdateRequest(BaseModel):
 class AuthorityRequest(BaseModel):
     agent_id: Identifier
     product_id: Identifier
-    max_amount: int = Field(gt=0)
-    total_limit: int | None = Field(default=None, gt=0)
+    max_amount: Price
+    total_limit: Total | None = None
     valid_minutes: int = Field(default=1440, gt=0, le=60 * 24 * 30)
 
     @model_validator(mode="after")
@@ -428,7 +429,7 @@ def create_authority(
             merchant_id=product.merchant_id,
             product_id=product.product_id,
             max_amount=body.max_amount,
-            total_limit=body.total_limit or body.max_amount,
+            total_limit=body.total_limit,
             currency=product.currency,
             expires_at=datetime.now(UTC) + timedelta(minutes=body.valid_minutes),
         )

@@ -1,7 +1,7 @@
 import logging
 import os
 import re
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from dotenv import load_dotenv
 
@@ -10,6 +10,10 @@ from backend.guardrails.schemas import UserIntent
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+# Far above any price. Lowering a budget is always safe.
+MAX_BUDGET = Decimal(10**12)
+MULTIPLIERS = {"": 1, "k": 1_000, "thousand": 1_000, "lakh": 100_000, "crore": 10**7}
 
 
 def parse_user_intent(request: str) -> UserIntent:
@@ -105,22 +109,27 @@ def _extract_size(request: str) -> int | None:
     return None
 
 
-def _extract_max_amount(request: str) -> int:
+def _extract_max_amount(request: str) -> Decimal:
     """
     Extract the maximum allowed purchase amount.
 
     Supports common deterministic forms such as:
         under ₹4,000
         below ₹4000
-        max ₹4,000
-        maximum 4000
+        max ₹499.50
+        maximum Rs 4000
         under 4k
+        up to 1.5 lakh
     """
 
-    amount_pattern = r"(\d[\d,]*(?:\.\d+)?)\s*(k\b)?"
+    amount_pattern = (
+        r"(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)"
+        r"\s*(?:(k|thousand|lakhs?|crores?)\b)?"
+    )
     patterns = [
-        rf"(?:under|below|max(?:imum)?|up\s*to)\s*(?:₹\s*)?{amount_pattern}",
-        rf"₹\s*{amount_pattern}\s*(?:or\s*less|maximum)",
+        r"\b(?:under|below|within|less\s*than|at\s*most|max(?:imum)?|up\s*to)\s*"
+        + amount_pattern,
+        rf"{amount_pattern}\s*(?:or\s*less|maximum)",
     ]
 
     for pattern in patterns:
@@ -128,8 +137,10 @@ def _extract_max_amount(request: str) -> int:
 
         if match:
             amount = Decimal(match.group(1).replace(",", ""))
-            rupees = int(amount * 1000 if match.group(2) else amount)
-            if rupees > 0:
-                return rupees
+            amount *= MULTIPLIERS[(match.group(2) or "").rstrip("s")]
+            # Fractions of a paisa are dropped, never rounded up.
+            amount = min(amount, MAX_BUDGET).quantize(Decimal("0.01"), ROUND_DOWN)
+            if amount > 0:
+                return amount
 
     raise ValueError("Could not determine the maximum purchase amount.")

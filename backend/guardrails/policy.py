@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from .schemas import (
     AuthorityEnvelope,
@@ -6,6 +7,7 @@ from .schemas import (
     PolicyDecision,
     PolicyResult,
     TransactionProposal,
+    rupees,
 )
 
 
@@ -13,7 +15,7 @@ def evaluate_transaction(
     proposal: TransactionProposal,
     authority: AuthorityEnvelope,
     product: MerchantProduct,
-    already_spent: int = 0,
+    already_spent: Decimal = Decimal(0),
 ) -> PolicyResult:
     """
     Deterministically evaluates whether a proposed transaction
@@ -43,15 +45,15 @@ def evaluate_transaction(
     # Check spending limit.
     if proposal.amount > authority.max_amount:
         reasons.append(
-            f"Transaction amount ₹{proposal.amount} exceeds "
-            f"authorized maximum ₹{authority.max_amount}."
+            f"Transaction amount {rupees(proposal.amount)} exceeds "
+            f"authorized maximum {rupees(authority.max_amount)}."
         )
 
     # Check the running total, so many small purchases cannot add up past it.
     if already_spent + proposal.amount > authority.total_limit:
         reasons.append(
-            f"Total spend would be ₹{already_spent + proposal.amount}, "
-            f"above the authority's ₹{authority.total_limit} limit."
+            f"Total spend would be {rupees(already_spent + proposal.amount)}, "
+            f"above the authority's {rupees(authority.total_limit)} limit."
         )
 
     if authority.revoked_at is not None:
@@ -77,8 +79,8 @@ def evaluate_transaction(
     current_total = product.price * proposal.quantity
     if current_total != proposal.amount:
         reasons.append(
-            f"Product price changed: proposed ₹{proposal.amount}, "
-            f"current price ₹{current_total}."
+            f"Product price changed: proposed {rupees(proposal.amount)}, "
+            f"current price {rupees(current_total)}."
         )
 
     # Check inventory.

@@ -1,6 +1,7 @@
 """Turning requests into transactions. No money moves in this module."""
 
 import uuid
+from decimal import Decimal
 
 from sqlalchemy import Connection
 
@@ -31,7 +32,7 @@ def evaluate(
     principal: Principal,
     authority_id: str,
     proposal: TransactionProposal,
-) -> tuple[PolicyResult, int]:
+) -> tuple[PolicyResult, Decimal]:
     """Check a proposal without saving anything. Returns (result, unit price)."""
     authority = repo.get_authority(connection, authority_id)
     principal.must_own_agent(authority.agent_id)
@@ -47,7 +48,7 @@ def start(
     principal: Principal,
     authority_id: str,
     proposal: TransactionProposal,
-) -> tuple[Transaction, PolicyResult, int]:
+) -> tuple[Transaction, PolicyResult, Decimal]:
     """Save a proposal with its decision. Budget is only held at execution."""
     result, price = evaluate(connection, principal, authority_id, proposal)
     allowed = result.decision == PolicyDecision.ALLOW
